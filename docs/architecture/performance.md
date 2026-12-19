@@ -1,50 +1,24 @@
 # Performance
 
-This document explains how GraphQL requests turn into SQL in this codebase, what performance properties the current design has, and where the main tradeoffs are.
-
-It is not a claim that arbitrary GraphQL automatically compiles to optimal SQL. The system is fast on the paths we have designed and measured, and predictable where we have added batching, indexing, and materialization.
-
-## Summary
-
-Current behavior:
-
-- published reads are usually cheap
-- draft and preview reads are more expensive
-- link-heavy list queries are now batched
-- deep StructuredText preview queries are now batched per request, but still scale with total block volume
-
-What changed recently:
-
-- block ancestry lookups are indexed
-- common content filter and order fields are indexed
-- linked record resolution is request-batched
-- preview StructuredText envelope materialization is request-batched
-- schema/bootstrap overhead is cached instead of rebuilt every request
-- system-table setup moved to an explicit setup step instead of the read path
-
-The result is that many previously multiplicative resolver patterns now behave roughly linearly in the amount of returned data.
+`execute()` and JSON requests to `POST /graphql` share a query planner. To compare
+both paths on the same blog fixture, run the [query benchmark](../../benchmarks/README.md).
 
 ## Architecture
 
-At a high level, a GraphQL request flows through these layers:
-
-1. GraphQL Yoga parses and validates the request.
-2. The schema builder provides field resolvers for content models, block models, assets, reverse refs, and query roots.
-3. Query resolvers fetch top-level records from `content_<model>` tables.
-4. Field resolvers fetch linked records, assets, and StructuredText payloads.
-5. StructuredText resolution may fetch block rows from `block_<model>` tables or read pre-materialized published snapshots.
-
-Relevant files:
-
-- [`src/graphql/handler.ts`](/Users/jokull/Code/agent-cms/src/graphql/handler.ts)
-- [`src/graphql/schema-builder.ts`](/Users/jokull/Code/agent-cms/src/graphql/schema-builder.ts)
-- [`src/graphql/query-resolvers.ts`](/Users/jokull/Code/agent-cms/src/graphql/query-resolvers.ts)
-- [`src/graphql/content-resolvers.ts`](/Users/jokull/Code/agent-cms/src/graphql/content-resolvers.ts)
-- [`src/graphql/block-resolvers.ts`](/Users/jokull/Code/agent-cms/src/graphql/block-resolvers.ts)
-- [`src/graphql/structured-text-resolver.ts`](/Users/jokull/Code/agent-cms/src/graphql/structured-text-resolver.ts)
-- [`src/services/structured-text-service.ts`](/Users/jokull/Code/agent-cms/src/services/structured-text-service.ts)
-- [`src/http/router.ts`](/Users/jokull/Code/agent-cms/src/http/router.ts)
-- [`src/index.ts`](/Users/jokull/Code/agent-cms/src/index.ts)
+1. The [handler](../../src/graphql/handler.ts) parses the document and picks the requested operation.
+   Each handler keeps up to 128 parsed documents, bounded by 131,072 source characters.
+   Documents over 16,384 characters skip the cache.
+2. The [metadata cache](../../src/graphql/schema-metadata.ts) loads models, fields and locales
+   once per schema version. D1 runs these three reads in one batch. The planner, preview
+   executor and GraphQL schema each build their own view of those definitions on first use.
+3. The [published planner](../../src/graphql/published-fast-path.ts) groups supported roots
+   into one statement. For a mixed page it sends only the remaining roots, with the
+   fragments and variables they use, to the [custom executor](../../src/graphql/custom-query-executor.ts)
+   or GraphQL resolvers. Queries with directives or variable defaults use GraphQL execution.
+4. Variables, permissions, records and asset lookups belong to the request. Only the parsed
+   documents, schema, validation decisions and plans survive between requests. A local schema
+   change invalidates the metadata immediately. Other isolates check the shared version
+   after the three-second TTL.
 
 ## Runtime Boundary
 
@@ -138,18 +112,11 @@ values, block-table unions, and nested StructuredText inside blocks) prefers:
 - batched StructuredText materialization
 - in-memory reconstruction of the nested response
 
-**Published path — a single *JSON-shaped* statement, not a flat join.** The
-published fast path in [`src/graphql/published-fast-path.ts`](../../src/graphql/published-fast-path.ts)
-*does* compile the whole response into one SQL statement, but it sidesteps row
-explosion by building the nested shape with SQLite JSON functions instead of
-joins: nested `json_object(...)` for object fields, correlated subqueries for
-links, and `json_group_array(...)` for lists, with the entire response assembled
-in a single `SELECT json_object(...)`. Because nesting is expressed as nested
-JSON rather than a cross product of rows, there is no parent-row duplication —
-the flat-join downsides above never arise.
-
-Both keep SQL indexable while serving a nested GraphQL API; they differ in where
-assembly happens (in the Worker for preview, in SQLite for published).
+**Published reads.** SQLite returns one JSON column per supported root. It filters,
+sorts and pages the records before projecting their fields. Each selected link uses
+a correlated lookup. Link lists retain the order of the stored IDs, including
+duplicates. The Worker batches further dependencies such as uploads and links inside
+StructuredText blocks by ID for each level of the result.
 
 ## Service Binding vs D1
 
@@ -185,48 +152,38 @@ That is why local SQLite measurements are useful for query-shape work, but real 
 
 ### Top-level record queries
 
-A root query like:
+This published page takes one SQL statement once the model definitions are warm.
 
 ```graphql
 query {
   allPosts(first: 20, orderBy: [publishedDate_DESC]) {
     id
     title
-    slug
+    author { name }
   }
+  _allPostsMeta { count }
 }
 ```
 
-typically becomes one top-level SQL query against a content table, for example:
-
-```sql
-SELECT * FROM "content_post"
-WHERE "_status" IN ('published', 'updated')
-ORDER BY "published_date" DESC
-LIMIT ?
-OFFSET ?
-```
-
-Additional root metadata queries, such as `_allPostsMeta { count }`, add another SQL statement.
-
-For a typical list query, the server then looks at which nested fields were selected and schedules follow-up batched fetches rather than joining everything into the root query.
+The list uses `json_group_array(json_object(...))` over the page of posts. The
+author lookup runs inside each object. The count is a second column in the same
+`SELECT`, so SQLite can return both results in one round trip.
 
 ### Link fields
 
-A field like `author` or `category` used to resolve one record at a time, which created classic N+1 behavior in list queries.
-
-Now, per request, link resolution is microbatched. Many sibling field resolutions are collapsed into one batched fetch per target model set:
+When a selection needs a separate lookup, the loader groups IDs across siblings.
+Large sets use a single JSON array parameter to stay within D1's binding limit.
 
 ```sql
-SELECT * FROM "content_author" WHERE id IN (?, ?, ...)
-SELECT * FROM "content_category" WHERE id IN (?, ?, ...)
+SELECT * FROM "content_author"
+WHERE id IN (SELECT value FROM json_each(?))
+  AND "_status" IN ('published', 'updated')
 ```
 
-That change is what made wide published list queries effectively flat in SQL statement count.
-
-Relevant file:
-
-- [`src/graphql/linked-record-loader.ts`](/Users/jokull/Code/agent-cms/src/graphql/linked-record-loader.ts)
+For reverse references through a single link, a correlated query picks the
+requested page of IDs for each parent before loading the records. Reverse counts
+also batch across parents. Both read the published link from the snapshot unless
+the request has draft access and asks for drafts.
 
 ### StructuredText fields
 
@@ -251,29 +208,15 @@ This is why published deep queries are relatively cheap.
 
 Relevant file:
 
-- [`src/services/publish-service.ts`](/Users/jokull/Code/agent-cms/src/services/publish-service.ts)
+- [`src/services/publish-service.ts`](../../src/services/publish-service.ts)
 
 #### Draft and preview mode
 
-Draft and preview reads work from the live relational block tables. A StructuredText field is resolved from:
-
-- the raw DAST value stored on the parent record or block
-- block rows under the current container and field
-- recursively nested StructuredText inside child blocks
-
-The core block lookup shape is:
-
-```sql
-SELECT * FROM "block_<block_model>"
-WHERE _root_record_id = ?
-  AND _root_field_api_key = ?
-  AND _parent_container_model_api_key = ?
-  AND _parent_field_api_key = ?
-  AND _parent_block_id IS NULL | = ?
-  AND id IN (?, ?, ...)
-```
-
-The important detail is `id IN (...)`. The resolver no longer fetches every block row for a container and filters later; it narrows to the block ids actually referenced by the current DAST fragment.
+The custom executor can read `content { value }` from the draft row alone.
+When a query selects blocks, the executor combines the requested fields across
+aliases and uses the cached block schemas to load just those columns. At each
+level it filters by ancestry and the IDs in the document. Each `UNION ALL`
+combines up to five block tables. D1 runs larger groups as a batch.
 
 The practical sequence is:
 
@@ -285,8 +228,8 @@ The practical sequence is:
 
 Relevant files:
 
-- [`src/graphql/structured-text-loader.ts`](/Users/jokull/Code/agent-cms/src/graphql/structured-text-loader.ts)
-- [`src/services/structured-text-service.ts`](/Users/jokull/Code/agent-cms/src/services/structured-text-service.ts)
+- [`src/graphql/structured-text-loader.ts`](../../src/graphql/structured-text-loader.ts)
+- [`src/services/structured-text-service.ts`](../../src/services/structured-text-service.ts)
 
 ## Indexing Strategy
 
@@ -306,30 +249,23 @@ Without this, preview StructuredText resolution degenerates into repeated scans 
 
 ### Content tables
 
-Content tables get indexes for common read patterns:
+The [schema engine](../../src/schema-engine/sql-ddl.ts) indexes editable slugs, links,
+dates, date-times and integers. It also creates composite indexes for link and
+date pairs. Published slug and single-link filters need separate indexes because
+the draft can change while the public record stays the same.
 
-- `slug`
-- `link`
-- `date`
-- `date_time`
-- `integer`
-
-They also get composite indexes for `link + date/date_time` pairs to support queries like:
-
-```graphql
-allPosts(filter: { category: { eq: $id } }, orderBy: [publishedDate_DESC])
-```
-
-which maps well to:
+For example, a published category page can use the following partial index.
 
 ```sql
-WHERE category = ?
-ORDER BY published_date DESC
+CREATE INDEX "idx_content_post:published:category:published_date"
+ON "content_post" (json_extract("_published_snapshot", '$.category'), "published_date" DESC)
+WHERE "_status" IN ('published', 'updated')
+  AND json_extract("_published_snapshot", '$.category') IS NOT NULL
 ```
 
-Relevant file:
-
-- [`src/schema-engine/sql-ddl.ts`](/Users/jokull/Code/agent-cms/src/schema-engine/sql-ddl.ts)
+The [setup migration](../../README.md#database-setup) builds these indexes on
+existing models. Only non-localized fields qualify. The indexes cost storage
+and add work when records change.
 
 ## What Is Fast
 
@@ -407,7 +343,7 @@ This is a coarse guardrail, not a precise cost model.
 
 Relevant file:
 
-- [`src/graphql/query-limits.ts`](/Users/jokull/Code/agent-cms/src/graphql/query-limits.ts)
+- [`src/graphql/query-limits.ts`](../../src/graphql/query-limits.ts)
 
 ## Tradeoffs
 
@@ -473,7 +409,7 @@ On the current local Miniflare-backed D1 benchmark fixture:
 
 Iteration notes and benchmark files are recorded in:
 
-- [`benchmarks/iterations-2026-03-16.md`](/Users/jokull/Code/agent-cms/benchmarks/iterations-2026-03-16.md)
+- [`benchmarks/iterations-2026-03-16.md`](../../benchmarks/iterations-2026-03-16.md)
 
 ## Preview Optimization Results (2026-03-20)
 
@@ -503,23 +439,10 @@ Explored and discarded (47 experiments):
 
 **Key insight**: The remaining preview bottleneck is not individual query cost — it's the number of sequential resolver round-trips. Further micro-optimization yields diminishing returns. The next win requires either (a) full SQLite JSON compilation that bypasses the resolver layer, or (b) accepting that preview materialization scales linearly with content volume by design.
 
-## What To Optimize Next
+## What to measure next
 
-The published read path is the primary delivery path for end users. The
-**SQLite JSON compilation** approach — compiling the whole GraphQL query into a
-single SQL statement with correlated subqueries and `json_group_array()`,
-bypassing the resolver layer — already ships here as
-[`src/graphql/published-fast-path.ts`](../../src/graphql/published-fast-path.ts)
-(the same technique Drizzle ORM's relational query system and Hasura's query
-engine use). Where that fast path applies, a published read is a single
-statement rather than a root query plus batched follow-ups.
-
-Remaining optimization targets:
-
-- **Extend JSON compilation to the preview path** (and to any published
-  selections the fast path does not yet cover, e.g. StructuredText). The preview
-  resolver path still pays for sequential resolver round-trips (see the key
-  insight above); giving it the same single-statement treatment is the next
-  large win.
-- **Handler overhead reduction**: eliminate double query parsing, skip schema
-  cache Effect.runPromise calls, short-circuit auth for unauthenticated reads.
+Use the [benchmark](../../benchmarks/README.md) to compare list size, nesting
+depth and SQL statement counts. A single SQL statement can still scan the
+whole table. Check `EXPLAIN QUERY PLAN` for filter and ordering changes. For
+deep previews, compare the bytes returned by each level of block lookups and
+the number of D1 round trips.

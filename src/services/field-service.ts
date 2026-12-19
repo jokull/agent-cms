@@ -4,9 +4,9 @@ import { Effect } from "effect";
 import { contentTableName } from "../dynamic/tables.js";
 import { SqlClient } from "effect/unstable/sql";
 import { generateId } from "../id.js";
-import { FIELD_TYPES, isFieldType } from "../types.js";
+import { FIELD_TYPES, isFieldType, type FieldType } from "../types.js";
 import { NotFoundError, ValidationError, DuplicateError, ReferenceConflictError } from "../errors.js";
-import { migrateContentTable } from "../schema-engine/sql-ddl.js";
+import { ensureContentFieldIndexes, migrateContentTable } from "../schema-engine/sql-ddl.js";
 import type { ModelRow, FieldRow } from "../db/row-types.js";
 import { parseFieldValidators } from "../db/row-types.js";
 import type { CreateFieldInput, UpdateFieldInput } from "./input-schemas.js";
@@ -420,7 +420,7 @@ function serializeDefaultValueForRecordColumn(value: StoredFieldValue | undefine
   return value;
 }
 
-const syncTable = Effect.fn("syncTable")(function* (modelId: string) {
+const syncTable = Effect.fn("syncTable")(function* (modelId: string, mode: "all" | "indexes" = "all") {
   const sql = yield* SqlClient.SqlClient;
   const models = yield* sql.unsafe<Pick<ModelRow, "api_key" | "is_block">>(
     "SELECT api_key, is_block FROM models WHERE id = ?",
@@ -429,15 +429,20 @@ const syncTable = Effect.fn("syncTable")(function* (modelId: string) {
   if (models.length === 0) return;
   const model = models[0];
 
-  const fields = yield* sql.unsafe<Pick<FieldRow, "api_key" | "field_type">>(
-    "SELECT api_key, field_type FROM fields WHERE model_id = ? ORDER BY position",
+  const fields = yield* sql.unsafe<Pick<FieldRow, "api_key" | "field_type" | "localized">>(
+    "SELECT api_key, field_type, localized FROM fields WHERE model_id = ? ORDER BY position",
     [modelId]
   );
-  yield* migrateContentTable(
-    model.api_key,
-    !!model.is_block,
-    fields.map((f) => ({ apiKey: f.api_key, fieldType: isFieldType(f.field_type) ? f.field_type : "string" }))
-  );
+  const definitions = fields.map((f) => ({
+    apiKey: f.api_key,
+    fieldType: (isFieldType(f.field_type) ? f.field_type : "string") satisfies FieldType,
+    localized: !!f.localized,
+  }));
+  if (mode === "indexes") {
+    if (!model.is_block) yield* ensureContentFieldIndexes(model.api_key, definitions);
+  } else {
+    yield* migrateContentTable(model.api_key, !!model.is_block, definitions);
+  }
 });
 
 export const listFields = Effect.fn("listFields")(function* (modelId: string) {
@@ -648,6 +653,11 @@ export const updateField = Effect.fn("updateField")(function* (fieldId: string, 
   }
 
   yield* sql.unsafe(`UPDATE fields SET ${sets.join(", ")} WHERE id = ?`, [...values, fieldId]);
+  // SQLite renames column references but leaves JSON paths in expression indexes unchanged.
+  if ((body.apiKey !== undefined && body.apiKey !== field.api_key) ||
+      (body.localized !== undefined && body.localized !== !!field.localized)) {
+    yield* syncTable(field.model_id, "indexes");
+  }
 
   yield* bumpSchemaVersion();
 

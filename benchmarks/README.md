@@ -5,7 +5,26 @@ Primary goal:
 - understand how GraphQL query shape maps to resolver and SQL cost
 - measure optimizations one iteration at a time
 
-## Local workflow
+## Compare `execute()` and `POST /graphql`
+
+Run from the repository root with Node 24 and the workspace dependencies installed.
+
+```bash
+npx tsx benchmarks/query-core.mts
+BENCH_DB=d1 npx tsx benchmarks/query-core.mts
+```
+
+The first command uses a temporary SQLite file. The second uses Miniflare's local D1
+binding. Each run seeds the blog through the REST API, checks that both interfaces return
+the same data, then reports median and p95 latency in milliseconds plus SQL statements
+per warmed HTTP request. HTTP timings include creating the request and decoding the
+response. Both commands run in process without a server or Cloudflare account.
+
+Defaults are `EXTRA_POST_COUNT=94` (100 posts total), `BENCH_WARMUP=5`, and
+`BENCH_ITERATIONS=50`. Keep the dataset, runtime, and backend fixed when comparing runs.
+Use a deployed Worker to measure network latency.
+
+## Benchmark a running Worker
 
 1. Start the blog example locally:
 

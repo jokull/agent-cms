@@ -1,5 +1,5 @@
 import { Effect } from "effect";
-import { contentTableName } from "../dynamic/tables.js";
+import { contentTableName, publishedFieldSql } from "../dynamic/tables.js";
 import { SqlClient } from "effect/unstable/sql";
 import type { FieldType } from "../types.js";
 import { getFieldTypeDef } from "../field-types.js";
@@ -119,6 +119,7 @@ export function ensureBlockLookupIndex(blockApiKey: string) {
 interface FieldDef {
   apiKey: string;
   fieldType: FieldType;
+  localized?: boolean;
 }
 
 function shouldIndexField(fieldType: FieldType): boolean {
@@ -129,60 +130,76 @@ function shouldIndexField(fieldType: FieldType): boolean {
     || fieldType === "integer";
 }
 
-function contentFieldIndexName(modelApiKey: string, fieldApiKey: string): string {
-  return `idx_${contentTableName(modelApiKey)}_${fieldApiKey}`;
-}
-
-function contentCompositeIndexName(modelApiKey: string, leftFieldApiKey: string, rightFieldApiKey: string): string {
-  return `idx_${contentTableName(modelApiKey)}_${leftFieldApiKey}_${rightFieldApiKey}`;
-}
-
-/** The full set of index names `ensureContentFieldIndexes` wants to exist for `fields`. */
-function desiredContentIndexNames(modelApiKey: string, fields: FieldDef[]): Set<string> {
-  const desired = new Set<string>();
+/**
+ * Published filters read snapshot values, which can diverge from the editable
+ * columns. A link/date index also serves a lookup on just the link. Exclude
+ * missing values so SQLite won't pick this index for an unfiltered scan.
+ */
+function publishedLookupIndexes(modelApiKey: string, fields: readonly FieldDef[]) {
+  const table = contentTableName(modelApiKey);
+  const indexes = new Map<string, string>();
+  const dates = fields.filter((field) => !field.localized && (field.fieldType === "date" || field.fieldType === "date_time"));
   for (const field of fields) {
-    if (shouldIndexField(field.fieldType)) {
-      desired.add(contentFieldIndexName(modelApiKey, field.apiKey));
+    if (field.localized || (field.fieldType !== "slug" && field.fieldType !== "link")) continue;
+    const value = publishedFieldSql(field.apiKey);
+    const ordering = field.fieldType === "link" && dates.length > 0 ? dates : [null];
+    for (const date of ordering) {
+      const name = `idx_${table}:published:${field.apiKey}${date ? `:${date.apiKey}` : ""}`;
+      // Match the editable link/date index's traversal order for reverse lookups.
+      const columns = date ? `${value}, "${date.apiKey}" DESC` : value;
+      indexes.set(name, `CREATE INDEX IF NOT EXISTS "${name}" ON "${table}" (${columns})
+        WHERE "_status" IN ('published', 'updated') AND ${value} IS NOT NULL`);
     }
   }
-  const linkFields = fields.filter((field) => field.fieldType === "link");
-  const temporalFields = fields.filter((field) => field.fieldType === "date" || field.fieldType === "date_time");
-  for (const linkField of linkFields) {
-    for (const temporalField of temporalFields) {
-      desired.add(contentCompositeIndexName(modelApiKey, linkField.apiKey, temporalField.apiKey));
+  return indexes;
+}
+
+/** Upgrade existing content tables without altering columns or unrelated indexes. */
+export function backfillPublishedLookupIndexes() {
+  return Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    const fields = yield* sql.unsafe<{ modelKey: string } & FieldDef>(
+      `SELECT m.api_key AS modelKey, f.api_key AS apiKey, f.field_type AS fieldType
+       FROM models m JOIN fields f ON f.model_id = m.id
+       WHERE m.is_block = 0 AND f.localized = 0 AND f.field_type IN ('slug', 'link', 'date', 'date_time')`,
+    );
+    const byModel = new Map<string, FieldDef[]>();
+    for (const field of fields) {
+      const group = byModel.get(field.modelKey) ?? [];
+      group.push(field);
+      byModel.set(field.modelKey, group);
+    }
+    for (const [modelKey, group] of byModel) {
+      for (const statement of publishedLookupIndexes(modelKey, group).values()) yield* sql.unsafe(statement);
+    }
+  });
+}
+
+function contentIndexes(modelApiKey: string, fields: FieldDef[]) {
+  const table = contentTableName(modelApiKey);
+  const indexes = publishedLookupIndexes(modelApiKey, fields);
+  const dates = fields.filter((field) => field.fieldType === "date" || field.fieldType === "date_time");
+  for (const field of fields) {
+    if (!shouldIndexField(field.fieldType)) continue;
+    const name = `idx_${table}_${field.apiKey}`;
+    indexes.set(name, `CREATE INDEX IF NOT EXISTS "${name}" ON "${table}" ("${field.apiKey}")`);
+    if (field.fieldType !== "link") continue;
+    for (const date of dates) {
+      const composite = `${name}_${date.apiKey}`;
+      indexes.set(composite,
+        `CREATE INDEX IF NOT EXISTS "${composite}" ON "${table}" ("${field.apiKey}", "${date.apiKey}" DESC)`);
     }
   }
-  return desired;
+  return indexes;
 }
 
 export function ensureContentFieldIndexes(modelApiKey: string, fields: FieldDef[]) {
   return Effect.gen(function* () {
     const sql = yield* SqlClient.SqlClient;
-    const tableName = contentTableName(modelApiKey);
-
-    // Reconcile before (re)creating: drops indexes left behind under old names by a
-    // model/field rename (#62), and indexes for fields whose type changed to one
-    // `shouldIndexField` no longer covers. See dropStaleIndexes for details.
-    yield* dropStaleIndexes(tableName, "idx_content_", desiredContentIndexNames(modelApiKey, fields));
-
-    for (const field of fields) {
-      if (!shouldIndexField(field.fieldType)) continue;
-      yield* sql.unsafe(
-        `CREATE INDEX IF NOT EXISTS "${contentFieldIndexName(modelApiKey, field.apiKey)}"
-         ON "${tableName}" ("${field.apiKey}")`
-      );
-    }
-
-    const linkFields = fields.filter((field) => field.fieldType === "link");
-    const temporalFields = fields.filter((field) => field.fieldType === "date" || field.fieldType === "date_time");
-    for (const linkField of linkFields) {
-      for (const temporalField of temporalFields) {
-        yield* sql.unsafe(
-          `CREATE INDEX IF NOT EXISTS "${contentCompositeIndexName(modelApiKey, linkField.apiKey, temporalField.apiKey)}"
-           ON "${tableName}" ("${linkField.apiKey}", "${temporalField.apiKey}" DESC)`
-        );
-      }
-    }
+    const indexes = contentIndexes(modelApiKey, fields);
+    // Reconcile indexes left behind by table/field renames or type changes.
+    yield* dropStaleIndexes(contentTableName(modelApiKey), "idx_content_", new Set(indexes.keys()));
+    for (const statement of indexes.values()) yield* sql.unsafe(statement);
   });
 }
 

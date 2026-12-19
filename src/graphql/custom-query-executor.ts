@@ -1,6 +1,7 @@
+import { bindList, jsonObjectSql } from "../sql-util.js";
 import { SqlClient } from "effect/unstable/sql";
 import { isBoolean, isNumber, isObjectRecord, isString, type DynamicRow, type StoredFieldValue } from "../dynamic/row-types.js";
-import { contentTableName } from "../dynamic/tables.js";
+import { contentTableName, publishedFieldSql } from "../dynamic/tables.js";
 import { Effect, Layer } from "effect";
 import {
   Kind,
@@ -14,13 +15,13 @@ import {
   type ValueNode,
   type GraphQLSchema,
 } from "graphql";
-import type { FieldRow, ModelRow, ParsedFieldRow } from "../db/row-types.js";
-import { parseFieldValidators } from "../db/row-types.js";
-import { getLinkTargets } from "../db/validators.js";
+import type { ModelRow, ParsedFieldRow } from "../db/row-types.js";
+import { getBlockWhitelist, getInlineBlockWhitelist, getLinkTargets } from "../db/validators.js";
 import { extractBlockIds, extractInlineBlockIds } from "../dast/index.js";
 import { runBatchedQueries, type BatchedQuery } from "../db/run-batched-queries.js";
 import {
   materializeStructuredTextValues,
+  prepareBlockSchemas,
   type StructuredTextEnvelope,
   type StructuredTextMaterializePlan,
 } from "../services/structured-text-service.js";
@@ -29,7 +30,8 @@ import type { DastDocInput, QueryVariableValue } from "./gql-types.js";
 import { pluralize, toCamelCase, toContentTypeName, toTypeName } from "./gql-utils.js";
 import { decodeSnapshot, deserializeRecord } from "../dynamic/decode.js";
 import { recordSqlMetrics } from "./sql-metrics.js";
-import { createVersionedCache } from "../services/schema-version.js";
+import { createSchemaMetadataCache, type SchemaMetadata } from "./schema-metadata.js";
+import { mergeObjectFields } from "./query-document.js";
 
 interface CustomQueryContext {
   readonly includeDrafts: boolean;
@@ -67,7 +69,7 @@ interface RootModelMeta {
 interface ExecutorMetadata {
   readonly contentByRootField: ReadonlyMap<string, RootModelMeta>;
   readonly contentByApiKey: ReadonlyMap<string, RootModelMeta>;
-  readonly blockByApiKey: ReadonlyMap<string, BlockModelMeta>;
+  readonly createMaterializeContext: ReturnType<typeof prepareBlockSchemas>;
   readonly blockByTypeName: ReadonlyMap<string, BlockModelMeta>;
 }
 
@@ -126,7 +128,7 @@ type FieldPlan =
       readonly kind: "structured_text";
       readonly responseKey: string;
       readonly field: ParsedFieldRow;
-      readonly valueSelected: boolean;
+      readonly valueKey: string | null;
       readonly blocksPlan: StructuredTextBlocksPlan | null;
       readonly inlineBlocksPlan: StructuredTextBlocksPlan | null;
     };
@@ -134,11 +136,6 @@ type FieldPlan =
 interface StructuredTextBlocksPlan {
   readonly includeTypename: boolean;
   readonly selectionsByBlockApiKey: ReadonlyMap<string, readonly FieldPlan[]>;
-}
-
-interface RootLinkPrefetchSpec {
-  readonly fieldApiKey: string;
-  readonly sqlExpression: string;
 }
 
 interface LinkBucketQuery {
@@ -332,7 +329,7 @@ function buildStructuredTextBlocksPlan(
 
   for (const entry of selections) {
     if (entry.kind === Kind.FIELD) {
-      if (entry.name.value === "__typename" && !entry.selectionSet) {
+      if (entry.name.value === "__typename" && !entry.selectionSet && !entry.alias) {
         includeTypename = true;
         continue;
       }
@@ -363,8 +360,9 @@ function buildFieldPlans(
   if (!selections) return null;
 
   const plans: FieldPlan[] = [];
-  for (const selection of selections) {
-    if (selection.kind !== Kind.FIELD) return null;
+  const fields = mergeObjectFields(selections);
+  if (!fields) return null;
+  for (const selection of fields) {
     if (selection.name.value === "id") {
       if (selection.selectionSet) return null;
       plans.push({ kind: "id", responseKey: selection.alias?.value ?? selection.name.value });
@@ -423,15 +421,17 @@ function buildFieldPlans(
     if (field.field_type === "structured_text") {
       const nestedSelections = collectSelections(selection.selectionSet, fragments);
       if (!nestedSelections) return null;
-      let valueSelected = false;
+      let valueKey: string | null = null;
       let blocksPlan: StructuredTextBlocksPlan | null = null;
       let inlineBlocksPlan: StructuredTextBlocksPlan | null = null;
       for (const nestedSelection of nestedSelections) {
         if (nestedSelection.kind !== Kind.FIELD) return null;
         if (nestedSelection.name.value === "value" && !nestedSelection.selectionSet) {
-          valueSelected = true;
+          if (valueKey) return null;
+          valueKey = nestedSelection.alias?.value ?? "value";
           continue;
         }
+        if (nestedSelection.alias) return null;
         if (nestedSelection.name.value === "blocks") {
           blocksPlan = buildStructuredTextBlocksPlan(nestedSelection, metadata, fragments, variables);
           if (!blocksPlan) return null;
@@ -448,7 +448,7 @@ function buildFieldPlans(
         kind: "structured_text",
         responseKey,
         field,
-        valueSelected,
+        valueKey,
         blocksPlan,
         inlineBlocksPlan,
       });
@@ -548,8 +548,8 @@ function projectStructuredText(
   localeOptions: LocaleProjectionOptions,
 ): DynamicRow {
   const result: DynamicRow = {};
-  if (plan.valueSelected) {
-    result.value = value.value;
+  if (plan.valueKey) {
+    result[plan.valueKey] = value.value;
   }
 
   if (plan.blocksPlan) {
@@ -642,10 +642,10 @@ function projectRow(
       continue;
     }
     if (selection.kind === "link") {
-      const prefetched = row[`__prefetch_${selection.field.api_key}`];
+      const prefetched = row[`__prefetch_${selection.responseKey}`];
       if (isObjectRecord(prefetched)) {
         result[selection.responseKey] = projectRow(
-          decodeSnapshot(prefetched, false),
+          prefetched,
           selection.target,
           selection.selections,
           linkBuckets,
@@ -672,9 +672,15 @@ function projectRow(
     const value = selection.field.localized
       ? pickLocalizedValue(rawValue, localeOptions)
       : rawValue;
-    result[selection.responseKey] = isStructuredTextEnvelope(value)
-      ? projectStructuredText(value, selection, linkBuckets, localeOptions)
-      : null;
+    // Draft rows already contain the DAST document. Only block selections
+    // require assembling an envelope from the block tables.
+    if (selection.valueKey && !selection.blocksPlan && !selection.inlineBlocksPlan && isDastDocument(value)) {
+      result[selection.responseKey] = { [selection.valueKey]: value };
+    } else {
+      result[selection.responseKey] = isStructuredTextEnvelope(value)
+        ? projectStructuredText(value, selection, linkBuckets, localeOptions)
+        : null;
+    }
   }
   return result;
 }
@@ -683,8 +689,9 @@ function collectRootLinkPlans(selections: readonly FieldPlan[]) {
   return selections.filter((selection): selection is Extract<FieldPlan, { kind: "link" }> => selection.kind === "link");
 }
 
-function collectStructuredTextPlans(selections: readonly FieldPlan[]) {
-  return selections.filter((selection): selection is Extract<FieldPlan, { kind: "structured_text" }> => selection.kind === "structured_text");
+function collectBlockSelections(selections: readonly FieldPlan[]) {
+  return selections.filter((selection): selection is Extract<FieldPlan, { kind: "structured_text" }> =>
+    selection.kind === "structured_text" && (selection.blocksPlan !== null || selection.inlineBlocksPlan !== null));
 }
 
 function buildLinkedRecordSelectClause(
@@ -722,69 +729,49 @@ function buildRootSelectClause(
   }
 
   const baseColumns = [...columns].map((column) => `"${plan.model.tableName}"."${column}"`);
-  const linkPrefetchSpecs = buildRootLinkPrefetchSpecs(plan);
-  const selectParts = [
-    ...baseColumns,
-    ...linkPrefetchSpecs.map((spec) => spec.sqlExpression),
-  ];
+  const selectParts = [...baseColumns, ...buildRootLinkPrefetchSql(plan, includeDrafts)];
   return `SELECT ${selectParts.join(", ")}`;
 }
 
-function mergeStructuredTextMaterializePlan(
-  target: Map<string, Map<string, StructuredTextMaterializePlan>>,
-  source: StructuredTextMaterializePlan,
-) {
-  for (const [blockApiKey, fieldPlans] of source.fieldsByBlockApiKey) {
-    const targetFieldPlans = target.get(blockApiKey) ?? new Map<string, StructuredTextMaterializePlan>();
-    for (const [fieldApiKey, nestedPlan] of fieldPlans) {
-      const existing = targetFieldPlans.get(fieldApiKey);
-      if (existing) {
-        const merged = new Map<string, Map<string, StructuredTextMaterializePlan>>();
-        mergeStructuredTextMaterializePlan(merged, existing);
-        mergeStructuredTextMaterializePlan(merged, nestedPlan);
-        targetFieldPlans.set(fieldApiKey, { fieldsByBlockApiKey: merged });
-        continue;
-      }
-      targetFieldPlans.set(fieldApiKey, nestedPlan);
-    }
-    target.set(blockApiKey, targetFieldPlans);
-  }
-}
-
-function appendStructuredTextMaterializePlan(
-  target: Map<string, Map<string, StructuredTextMaterializePlan>>,
-  blocksPlan: StructuredTextBlocksPlan | null,
-) {
-  if (!blocksPlan) return;
-
-  for (const [blockApiKey, selections] of blocksPlan.selectionsByBlockApiKey) {
-    const fieldPlans = target.get(blockApiKey) ?? new Map<string, StructuredTextMaterializePlan>();
-    for (const selection of selections) {
-      if (selection.kind !== "structured_text") continue;
-      const nextPlan = buildStructuredTextMaterializePlan(selection);
-      const existingPlan = fieldPlans.get(selection.field.api_key);
-      if (existingPlan) {
-        const merged = new Map<string, Map<string, StructuredTextMaterializePlan>>();
-        mergeStructuredTextMaterializePlan(merged, existingPlan);
-        mergeStructuredTextMaterializePlan(merged, nextPlan);
-        fieldPlans.set(selection.field.api_key, { fieldsByBlockApiKey: merged });
-        continue;
-      }
-      fieldPlans.set(selection.field.api_key, nextPlan);
-    }
-    if (fieldPlans.size > 0) {
-      target.set(blockApiKey, fieldPlans);
-    }
-  }
-}
-
-function buildStructuredTextMaterializePlan(
+// A field can occur under several aliases and in both block positions. Read
+// their combined projection once, then let each alias select its own result.
+function addBlockFields(
+  plan: StructuredTextMaterializePlan,
   selection: Extract<FieldPlan, { kind: "structured_text" }>,
-): StructuredTextMaterializePlan {
-  const fieldsByBlockApiKey = new Map<string, Map<string, StructuredTextMaterializePlan>>();
-  appendStructuredTextMaterializePlan(fieldsByBlockApiKey, selection.blocksPlan);
-  appendStructuredTextMaterializePlan(fieldsByBlockApiKey, selection.inlineBlocksPlan);
-  return { fieldsByBlockApiKey };
+) {
+  for (const blocks of [selection.blocksPlan, selection.inlineBlocksPlan]) {
+    if (!blocks) continue;
+    for (const [block, selections] of blocks.selectionsByBlockApiKey) {
+      const fields = plan.fieldsByBlockApiKey.get(block) ?? new Map<string, StructuredTextMaterializePlan>();
+      for (const child of selections) {
+        if (child.kind === "id" || child.kind === "typename") continue;
+        const key = child.field.api_key;
+        const nested = fields.get(key) ?? { fieldsByBlockApiKey: new Map() };
+        if (child.kind === "structured_text") addBlockFields(nested, child);
+        fields.set(key, nested);
+      }
+      plan.fieldsByBlockApiKey.set(block, fields);
+    }
+  }
+}
+
+function planBlockReads(selections: readonly FieldPlan[]) {
+  const reads = new Map<string, { field: ParsedFieldRow; selectedNestedFieldsPlan: StructuredTextMaterializePlan }>();
+  for (const selection of collectBlockSelections(selections)) {
+    const field = selection.field;
+    const read = reads.get(field.api_key) ?? { field, selectedNestedFieldsPlan: { fieldsByBlockApiKey: new Map() } };
+    addBlockFields(read.selectedNestedFieldsPlan, selection);
+    reads.set(field.api_key, read);
+  }
+  return [...reads.values()].map((read) => {
+    const blocks = getBlockWhitelist(read.field.validators);
+    const inline = getInlineBlockWhitelist(read.field.validators) ?? blocks;
+    // An empty whitelist in either position allows any block model.
+    const allowedBlockApiKeys = blocks?.length && inline?.length
+      ? [...new Set([...blocks, ...inline])]
+      : undefined;
+    return { ...read, allowedBlockApiKeys };
+  });
 }
 
 function createRunSql(sqlLayer: Layer.Layer<SqlClient.SqlClient>) {
@@ -800,11 +787,11 @@ function createRunSql(sqlLayer: Layer.Layer<SqlClient.SqlClient>) {
   };
 }
 
-function buildRootLinkPrefetchSpecs(plan: RootPlan): readonly RootLinkPrefetchSpec[] {
-  const specs: RootLinkPrefetchSpec[] = [];
+function buildRootLinkPrefetchSql(plan: RootPlan, includeDrafts: boolean) {
+  const columns: string[] = [];
 
   for (const selection of collectRootLinkPlans(plan.selections)) {
-    const jsonParts = [`'id', linked.id`, `'_published_snapshot', linked._published_snapshot`];
+    const jsonParts = new Map([["id", "linked.id"]]);
     let supported = true;
 
     for (const nestedSelection of selection.selections) {
@@ -813,46 +800,27 @@ function buildRootLinkPrefetchSpecs(plan: RootPlan): readonly RootLinkPrefetchSp
         supported = false;
         break;
       }
-      jsonParts.push(`'${nestedSelection.field.api_key}', linked."${nestedSelection.field.api_key}"`);
+      const field = nestedSelection.field;
+      const raw = `linked."${field.api_key}"`;
+      const value = !includeDrafts ? publishedFieldSql(field.api_key, "linked")
+        : field.localized || field.field_type === "json" ? `CASE WHEN json_valid(${raw}) THEN json(${raw}) ELSE ${raw} END`
+        : raw;
+      jsonParts.set(field.api_key, value);
     }
 
     if (!supported) continue;
 
-    specs.push({
-      fieldApiKey: selection.field.api_key,
-      sqlExpression: `(SELECT json_object(${jsonParts.join(", ")}) FROM "${selection.target.tableName}" linked WHERE linked.id = "${plan.model.tableName}"."${selection.field.api_key}" LIMIT 1) AS "__prefetch_${selection.field.api_key}"`,
-    });
+    const parent = `"${plan.model.tableName}"`;
+    const id = includeDrafts ? `${parent}."${selection.field.api_key}"` : publishedFieldSql(selection.field.api_key, parent);
+    const status = includeDrafts ? "" : ` AND linked."_status" IN ('published', 'updated')`;
+    columns.push(`(SELECT ${jsonObjectSql([...jsonParts])} FROM "${selection.target.tableName}" linked
+      WHERE linked.id = ${id}${status} LIMIT 1) AS "__prefetch_${selection.responseKey}"`);
   }
 
-  return specs;
+  return columns;
 }
 
-async function fetchExecutorMetadata(
-  runSql: RunSqlFn,
-): Promise<ExecutorMetadata> {
-  const [models, blockModels, fields] = await Promise.all([
-    runSql(Effect.gen(function* () {
-      const sql = yield* SqlClient.SqlClient;
-      return yield* sql.unsafe<ModelRow>("SELECT * FROM models WHERE is_block = 0");
-    }), { phase: "metadata" }),
-    runSql(Effect.gen(function* () {
-      const sql = yield* SqlClient.SqlClient;
-      return yield* sql.unsafe<ModelRow>("SELECT * FROM models WHERE is_block = 1");
-    }), { phase: "metadata" }),
-    runSql(Effect.gen(function* () {
-      const sql = yield* SqlClient.SqlClient;
-      return yield* sql.unsafe<FieldRow>("SELECT * FROM fields ORDER BY position");
-    }), { phase: "metadata" }),
-  ]);
-
-  const fieldsByModelId = new Map<string, ParsedFieldRow[]>();
-  for (const field of fields) {
-    const parsed = parseFieldValidators(field);
-    const list = fieldsByModelId.get(field.model_id) ?? [];
-    list.push(parsed);
-    fieldsByModelId.set(field.model_id, list);
-  }
-
+function buildExecutorMetadata({ models, blockModels, fieldsByModelId }: SchemaMetadata): ExecutorMetadata {
   const contentByApiKey = new Map<string, RootModelMeta>();
   const contentByRootField = new Map<string, RootModelMeta>();
   for (const model of models) {
@@ -877,7 +845,6 @@ async function fetchExecutorMetadata(
     contentByRootField.set(meta.listName, meta);
   }
 
-  const blockByApiKey = new Map<string, BlockModelMeta>();
   const blockByTypeName = new Map<string, BlockModelMeta>();
   for (const model of blockModels) {
     const modelFields = fieldsByModelId.get(model.id) ?? [];
@@ -887,14 +854,13 @@ async function fetchExecutorMetadata(
       fields: modelFields,
       fieldsByGqlName: buildFieldsByGqlName(modelFields),
     } satisfies BlockModelMeta;
-    blockByApiKey.set(model.api_key, meta);
     blockByTypeName.set(meta.typeName, meta);
   }
 
   return {
     contentByRootField,
     contentByApiKey,
-    blockByApiKey,
+    createMaterializeContext: prepareBlockSchemas(blockModels, fieldsByModelId),
     blockByTypeName,
   };
 }
@@ -1013,10 +979,11 @@ async function queryRoots(
 
 async function materializeRootStructuredText(
   runSql: RunSqlFn,
+  metadata: ExecutorMetadata,
   plan: RootPlan,
   rows: DynamicRow[],
 ): Promise<void> {
-  const structuredTextPlans = collectStructuredTextPlans(plan.selections);
+  const structuredTextPlans = planBlockReads(plan.selections);
   if (structuredTextPlans.length === 0 || rows.length === 0) return;
 
   const requests: Array<{
@@ -1053,8 +1020,8 @@ async function materializeRootStructuredText(
           const requestKey = `${selection.field.api_key}:${locale}:${String(rowId)}`;
           requests.push({
             requestKey,
-            allowedBlockApiKeys: undefined,
-            selectedNestedFieldsPlan: buildStructuredTextMaterializePlan(selection),
+            allowedBlockApiKeys: selection.allowedBlockApiKeys,
+            selectedNestedFieldsPlan: selection.selectedNestedFieldsPlan,
             parentContainerModelApiKey: plan.model.model.api_key,
             parentBlockId: null,
             parentFieldApiKey: selection.field.api_key,
@@ -1072,8 +1039,8 @@ async function materializeRootStructuredText(
       } else {
         requests.push({
           requestKey: `${selection.field.api_key}:${String(rowId)}`,
-          allowedBlockApiKeys: undefined,
-          selectedNestedFieldsPlan: buildStructuredTextMaterializePlan(selection),
+          allowedBlockApiKeys: selection.allowedBlockApiKeys,
+          selectedNestedFieldsPlan: selection.selectedNestedFieldsPlan,
           parentContainerModelApiKey: plan.model.model.api_key,
           parentBlockId: null,
           parentFieldApiKey: selection.field.api_key,
@@ -1087,7 +1054,10 @@ async function materializeRootStructuredText(
 
   if (requests.length === 0) return;
 
-  const materialized = await runSql(materializeStructuredTextValues({ requests }), {
+  const materialized = await runSql(materializeStructuredTextValues({
+    requests,
+    materializeContext: metadata.createMaterializeContext(),
+  }), {
     recordMetrics: false,
     phase: "st_frontier",
   });
@@ -1209,8 +1179,9 @@ function buildStructuredTextLinkQueries(
   const idsByBucket = new Map<string, Set<string>>();
   const descriptorsByBucket = new Map<string, LinkBucketDescriptor>();
 
+  const selections = collectBlockSelections(plan.selections);
   for (const row of rows) {
-    for (const selection of collectStructuredTextPlans(plan.selections)) {
+    for (const selection of selections) {
       const rawValue = row[selection.field.api_key];
       if (isStructuredTextEnvelope(rawValue)) {
         collectStructuredTextLinkIds(rawValue, selection, idsByBucket, descriptorsByBucket);
@@ -1236,8 +1207,8 @@ function buildStructuredTextLinkQueries(
       continue;
     }
     const idList = [...ids];
-    const placeholders = idList.map(() => "?").join(", ");
-    let query = `${buildLinkedRecordSelectClause(descriptor.target, descriptor.selections, context.includeDrafts)} FROM "${descriptor.target.tableName}" WHERE id IN (${placeholders})`;
+    const batch = bindList(idList);
+    let query = `${buildLinkedRecordSelectClause(descriptor.target, descriptor.selections, context.includeDrafts)} FROM "${descriptor.target.tableName}" WHERE id IN (${batch.sql})`;
     if (!context.includeDrafts) {
       query += ` AND "_status" IN ('published', 'updated')`;
     }
@@ -1245,7 +1216,7 @@ function buildStructuredTextLinkQueries(
       bucketKey,
       query: {
         sql: query,
-        params: idList,
+        params: batch.params,
       },
     });
   }
@@ -1257,10 +1228,10 @@ function buildRootLinkQueries(
   rows: readonly DynamicRow[],
   context: CustomQueryContext,
 ): readonly LinkBucketQuery[] {
-  const prefetchedFieldApiKeys = new Set(buildRootLinkPrefetchSpecs(plan).map((spec) => spec.fieldApiKey));
+  if (rows.length === 0) return [];
   const queries: LinkBucketQuery[] = [];
   for (const selection of collectRootLinkPlans(plan.selections)) {
-    if (prefetchedFieldApiKeys.has(selection.field.api_key)) {
+    if (Object.hasOwn(rows[0], `__prefetch_${selection.responseKey}`)) {
       continue;
     }
     const ids = [...new Set(rows.map((row) => row[selection.field.api_key]).filter((value): value is string => isString(value)))];
@@ -1268,8 +1239,8 @@ function buildRootLinkQueries(
       continue;
     }
 
-    const placeholders = ids.map(() => "?").join(", ");
-    let query = `${buildLinkedRecordSelectClause(selection.target, selection.selections, context.includeDrafts)} FROM "${selection.target.tableName}" WHERE id IN (${placeholders})`;
+    const batch = bindList(ids);
+    let query = `${buildLinkedRecordSelectClause(selection.target, selection.selections, context.includeDrafts)} FROM "${selection.target.tableName}" WHERE id IN (${batch.sql})`;
     if (!context.includeDrafts) {
       query += ` AND "_status" IN ('published', 'updated')`;
     }
@@ -1278,28 +1249,19 @@ function buildRootLinkQueries(
       bucketKey: getLinkBucketKey(selection.field.api_key, selection.target.model.api_key),
       query: {
         sql: query,
-        params: ids,
+        params: batch.params,
       },
     });
   }
   return queries;
 }
 
-export function createCustomQueryExecutor(sqlLayer: Layer.Layer<SqlClient.SqlClient>) {
+export function createCustomQueryExecutor(
+  sqlLayer: Layer.Layer<SqlClient.SqlClient>,
+  metadataCache = createSchemaMetadataCache(sqlLayer),
+) {
   const runSql = createRunSql(sqlLayer);
-
-  // Per-isolate metadata cache that self-invalidates against the shared D1
-  // schema_version so schema mutations handled by another isolate converge here
-  // within SCHEMA_VERSION_TTL_MS.
-  const metadataCache = createVersionedCache<ExecutorMetadata>(sqlLayer, () => fetchExecutorMetadata(runSql));
-
-  function getMetadata() {
-    return metadataCache.get();
-  }
-
-  function invalidate() {
-    metadataCache.invalidate();
-  }
+  const getMetadata = metadataCache.derive(buildExecutorMetadata);
 
   async function tryExecute(params: {
     readonly document: DocumentNode;
@@ -1318,7 +1280,7 @@ export function createCustomQueryExecutor(sqlLayer: Layer.Layer<SqlClient.SqlCli
         ? [rootPayload]
         : [];
 
-    await materializeRootStructuredText(runSql, plan, rows);
+    await materializeRootStructuredText(runSql, metadata, plan, rows);
     const rootLinkQueries = buildRootLinkQueries(plan, rows, params.context);
     const structuredTextLinkQueries = buildStructuredTextLinkQueries(plan, rows, params.context);
     const linkBuckets = await loadStructuredTextLinks(
@@ -1350,6 +1312,6 @@ export function createCustomQueryExecutor(sqlLayer: Layer.Layer<SqlClient.SqlCli
 
   return {
     tryExecute,
-    invalidate,
+    invalidate: metadataCache.invalidate,
   };
 }

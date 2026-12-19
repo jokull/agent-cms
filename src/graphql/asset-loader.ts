@@ -20,6 +20,7 @@
  * overlays its own media reference (alt/title/focalPoint/customData) on top,
  * and those overlay rules differ between content fields, block fields and SEO.
  */
+import { bindList } from "../sql-util.js";
 import { Effect, Exit, Request, RequestResolver } from "effect";
 import { SqlClient } from "effect/unstable/sql";
 import type { AssetRow } from "../db/row-types.js";
@@ -52,13 +53,13 @@ export async function batchFetchAssetRows(
   ids: readonly string[],
 ): Promise<Map<string, AssetRow>> {
   if (ids.length === 0) return new Map();
-  const placeholders = ids.map(() => "?").join(", ");
+  const batch = bindList(ids);
   const rows = await runSql(
     Effect.gen(function* () {
       const s = yield* SqlClient.SqlClient;
       return yield* s.unsafe<AssetRow>(
-        `SELECT * FROM assets WHERE id IN (${placeholders})`,
-        [...ids],
+        `SELECT * FROM assets WHERE id IN (${batch.sql})`,
+        batch.params,
       );
     }),
   );

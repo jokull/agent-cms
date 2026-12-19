@@ -1,6 +1,7 @@
 import { isBoolean, isObject, isObjectRecord, isString, type DynamicRow, type StoredFieldValue } from "../dynamic/row-types.js";
 import { Effect, Schema, SchemaIssue } from "effect";
 
+import { jsonObjectSql } from "../sql-util.js";
 import { contentTableName } from "../dynamic/tables.js";
 
 import { SqlClient, SqlError } from "effect/unstable/sql";
@@ -129,6 +130,10 @@ const getBlockModelSchema = Effect.fn("getBlockModelSchema")(function* (sql: Sql
   }
   const model = rows[0];
   const fields = yield* getParsedFields(sql, model.id);
+  return buildBlockModelSchema(model, fields);
+});
+
+function buildBlockModelSchema(model: { id: string; api_key: string }, fields: ParsedFieldRow[]): BlockModelSchema {
   const structuredTextAllowedBlockApiKeysByField = new Map<string, readonly string[]>();
   for (const field of fields) {
     if (field.field_type === "structured_text") {
@@ -142,8 +147,24 @@ const getBlockModelSchema = Effect.fn("getBlockModelSchema")(function* (sql: Sql
     apiKey: model.api_key,
     fields,
     structuredTextAllowedBlockApiKeysByField,
-  } satisfies BlockModelSchema;
-});
+  };
+}
+
+/** Reuse the GraphQL schema generation's metadata, with fresh per-request maps. */
+export function prepareBlockSchemas(
+  blockModels: readonly { id: string; api_key: string }[],
+  fieldsByModelId: ReadonlyMap<string, ParsedFieldRow[]>,
+) {
+  const schemas = new Map<string, BlockModelSchema>();
+  for (const model of blockModels) {
+    schemas.set(model.api_key, buildBlockModelSchema(model, fieldsByModelId.get(model.id) ?? []));
+  }
+  return (): MaterializeContext => ({
+    blockModels,
+    blockModelSchemas: new Map(schemas),
+    candidateBlockModels: new Map(),
+  });
+}
 
 const getBlockModelSchemaCached = Effect.fn("getBlockModelSchemaCached")(function* (ctx: MaterializeContext, sql: SqlClient.SqlClient, blockApiKey: string) {
   const cached = ctx.blockModelSchemas.get(blockApiKey);
@@ -615,7 +636,7 @@ interface MaterializeStructuredTextParams {
 }
 
 export interface StructuredTextMaterializePlan {
-  fieldsByBlockApiKey: ReadonlyMap<string, ReadonlyMap<string, StructuredTextMaterializePlan>>;
+  readonly fieldsByBlockApiKey: Map<string, Map<string, StructuredTextMaterializePlan>>;
 }
 
 interface MaterializeStructuredTextRequest extends MaterializeStructuredTextParams {
@@ -652,9 +673,18 @@ function parseMaterializeStructuredTextRequest(request: MaterializeStructuredTex
   } satisfies ParsedMaterializeStructuredTextRequest;
 }
 
-function getMaterializeBatchGroupKey(params: MaterializeStructuredTextParams) {
+function getMaterializeBatchGroupKey(
+  params: MaterializeStructuredTextParams,
+  planKeys: Map<StructuredTextMaterializePlan, string>,
+) {
   const allowed = params.allowedBlockApiKeys?.join(",") ?? "*";
-  const planKey = serializeMaterializePlan(params.selectedNestedFieldsPlan);
+  const plan = params.selectedNestedFieldsPlan;
+  let planKey = "*";
+  if (plan) {
+    // All rows in a list normally share the same projection.
+    planKey = planKeys.get(plan) ?? serializeMaterializePlan(plan);
+    planKeys.set(plan, planKey);
+  }
   return [
     params.parentContainerModelApiKey,
     params.parentFieldApiKey,
@@ -680,33 +710,8 @@ function serializeMaterializePlan(plan: StructuredTextMaterializePlan | undefine
 }
 
 /**
- * Build the block-materialization query as a SINGLE `UNION ALL` statement over
- * all candidate block models, instead of one structurally-identical SELECT per
- * model collapsed via D1 `batch()`.
- *
- * Every branch shares the same projection, predicate, and bound values; the only
- * per-branch differences are the table name, the `'<api_key>' AS __block_api_key`
- * self-tag (so flattened rows remain identifiable), and the `json_object(...)`
- * field projection. Returning one statement means 1 round trip on any backend
- * (D1 or a future Postgres backend), independent of the `batch()` API.
- *
- * Id lists are bound as single JSON parameters via `json_each(?)` (a pattern
- * already used across the codebase — driver support is confirmed) rather than
- * `IN (?,?,…)` placeholder expansion. This keeps the SQL text stable regardless
- * of id-list cardinality (the statement cache no longer sees a distinct query
- * per list length) and keeps each branch's param tuple constant-sized.
- *
- * Params are bound left-to-right across all `UNION ALL` branches; since every
- * branch shares identical values, the shared per-branch tuple is repeated once
- * per model. The tuple is:
- *   (rootRecordIdsJson, rootFieldApiKey, parentContainerModelApiKey,
- *    parentFieldApiKey, [parentBlockIdsJson], blockIdsJson)
- * with parentBlockIdsJson present only when parent blocks are non-empty (the
- * `_parent_block_id IS NULL` branch binds nothing there).
- *
- * Returns an at-most-one-element array so the existing `runHotBlockQueries`
- * plumbing and the callers' flattening (`rowGroups.flat()` / the per-group loop)
- * stay unchanged. An empty `blockModels` yields no query.
+ * D1 accepts five terms per compound SELECT. Group block tables with UNION
+ * ALL up to that limit, then send all groups together in one D1 batch.
  */
 function buildMaterializeQueries(params: {
   blockModels: readonly BlockModelSchema[];
@@ -738,8 +743,8 @@ function buildMaterializeQueries(params: {
   ];
 
   const branches = params.blockModels.map((model) => {
-    const payloadParts = model.fields.map((field) => `'${field.api_key}', "${field.api_key}"`).join(", ");
-    return `SELECT id, _root_record_id, _root_field_api_key, _parent_block_id, '${model.apiKey}' AS __block_api_key, json_object(${payloadParts}) AS __payload
+    const payload = jsonObjectSql(model.fields.map((field) => [field.api_key, `"${field.api_key}"`]));
+    return `SELECT id, _root_record_id, _root_field_api_key, _parent_block_id, '${model.apiKey}' AS __block_api_key, ${payload} AS __payload
        FROM "block_${model.apiKey}"
        WHERE _root_record_id IN (SELECT value FROM json_each(?))
          AND _root_field_api_key = ?
@@ -749,10 +754,16 @@ function buildMaterializeQueries(params: {
          AND id IN (SELECT value FROM json_each(?))`;
   });
 
-  return [{
-    sql: branches.join("\n     UNION ALL\n"),
-    params: params.blockModels.flatMap(() => perBranchParams),
-  }];
+  const queries: BatchedQuery[] = [];
+  const perStatement = 5;
+  for (let i = 0; i < branches.length; i += perStatement) {
+    const group = branches.slice(i, i + perStatement);
+    queries.push({
+      sql: group.join("\n     UNION ALL\n"),
+      params: group.flatMap(() => perBranchParams),
+    });
+  }
+  return queries;
 }
 
 export const materializeStructuredTextValues = Effect.fn("materializeStructuredTextValues")(function* (params: {
@@ -787,8 +798,9 @@ export const materializeStructuredTextValues = Effect.fn("materializeStructuredT
   const blockModels = yield* fetchBlockModelsCached(materializeContext, sql);
   const requestsByGroup = new Map<string, ParsedMaterializeStructuredTextRequest[]>();
 
+  const planKeys = new Map<StructuredTextMaterializePlan, string>();
   for (const request of parsedRequests) {
-    const groupKey = getMaterializeBatchGroupKey(request.params);
+    const groupKey = getMaterializeBatchGroupKey(request.params, planKeys);
     const group = requestsByGroup.get(groupKey);
     if (group) group.push(request);
     else requestsByGroup.set(groupKey, [request]);
@@ -830,12 +842,18 @@ export const materializeStructuredTextValues = Effect.fn("materializeStructuredT
       candidateBlockModels.map((model) => getBlockModelSchemaCached(materializeContext, sql, model.api_key)),
       { concurrency: "unbounded" },
     );
-    const blockModelByApiKey = new Map(blockModelSchemas.map((model) => [model.apiKey, model] as const));
+    const selection = sample.params.selectedNestedFieldsPlan;
+    const projectedModels = selection ? blockModelSchemas.map((model) => {
+      const selected = selection.fieldsByBlockApiKey.get(model.apiKey);
+      // Even a fragment with no requested columns needs the block's ID and type.
+      return { ...model, fields: model.fields.filter((field) => selected?.has(field.api_key)) };
+    }) : blockModelSchemas;
+    const blockModelByApiKey = new Map<string, BlockModelSchema>(projectedModels.map((model) => [model.apiKey, model]));
     const rootRecordIdList = [...rootRecordIds];
     const blockIds = [...allBlockIds];
     const parentBlockIdList = [...parentBlockIds];
     const rowGroups = yield* runHotBlockQueries<DynamicRow>(buildMaterializeQueries({
-      blockModels: blockModelSchemas,
+      blockModels: projectedModels,
       rootRecordIds: rootRecordIdList,
       rootFieldApiKey: sample.params.rootFieldApiKey,
       parentContainerModelApiKey: sample.params.parentContainerModelApiKey,

@@ -71,6 +71,33 @@ describe("@effect/sql DDL operations", () => {
     );
   });
 
+  it("uses indexed published slug and link lookups, including ordered lists", async () => {
+    await run(Effect.gen(function* () {
+      yield* createContentTable("post", [
+        { apiKey: "slug", fieldType: "slug" },
+        { apiKey: "category", fieldType: "link" },
+        { apiKey: "published_date", fieldType: "date" },
+      ]);
+      const sql = yield* SqlClient.SqlClient;
+      for (const condition of [
+        `json_extract(row_data."_published_snapshot", '$.slug') = ?`,
+        `json_extract(row_data."_published_snapshot", '$.category') = ? ORDER BY "published_date" DESC`,
+      ]) {
+        const plan = yield* sql.unsafe<{ detail: string }>(
+          `EXPLAIN QUERY PLAN SELECT id FROM "content_post" row_data
+           WHERE row_data."_status" IN ('published', 'updated') AND ${condition} LIMIT 20`,
+          ["lookup"],
+        );
+        expect(plan.map((row) => row.detail)).toEqual([expect.stringContaining("SEARCH row_data USING INDEX")]);
+      }
+      yield* migrateContentTable("post", false, [{ apiKey: "title", fieldType: "string" }]);
+      const leftover = yield* sql.unsafe(
+        "SELECT name FROM sqlite_master WHERE type='index' AND tbl_name='content_post' AND sql IS NOT NULL",
+      );
+      expect(leftover).toHaveLength(0);
+    }));
+  });
+
   it("creates a block table", async () => {
     await run(
       Effect.gen(function* () {

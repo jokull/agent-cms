@@ -43,7 +43,7 @@
     "name": "filter_by_category",
     "includeDrafts": false,
     "variables": { "categoryId": "__CATEGORY_ID__:engineering", "first": 20 },
-    "query": "query BenchPostsByCategory($categoryId: ID!, $first: Int) { allPosts(first: $first, filter: { category: { eq: $categoryId } }, orderBy: [publishedDate_DESC]) { id title slug excerpt publishedDate category { id name slug } author { id name } } _allPostsMeta(filter: { category: { eq: $categoryId } }) { count } }"
+    "query": "query BenchPostsByCategory($categoryId: ItemId!, $first: Int) { allPosts(first: $first, filter: { category: { eq: $categoryId } }, orderBy: [publishedDate_DESC]) { id title slug excerpt publishedDate category { id name slug } author { id name } } _allPostsMeta(filter: { category: { eq: $categoryId } }) { count } }"
   },
   {
     "name": "page_simulation",

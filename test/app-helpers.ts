@@ -24,7 +24,7 @@ export function createTestApp(options?: Parameters<typeof createWebHandler>[1]) 
 
   const webHandler = createWebHandler(sqlLayer, options);
 
-  return { handler: webHandler.fetch, sqlLayer };
+  return { handler: webHandler.fetch, execute: webHandler.execute, sqlLayer };
 }
 
 /**

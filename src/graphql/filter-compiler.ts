@@ -13,7 +13,7 @@ import { isBoolean, isNumber, isObjectRecord, isString, type DynamicRow, type St
  * - Logical: AND, OR (nestable)
  */
 
-import { buildPatternMatch } from "../sql-util.js";
+import { bindList, buildPatternMatch } from "../sql-util.js";
 import type { QueryVariableValue } from "./gql-types.js";
 
 
@@ -253,54 +253,29 @@ function compileOperator(
     case "lte":
       return { sql: `${col} <= ?`, params: [expected] };
 
-    // --- Set membership (scalar column) ---
     case "in":
-      if (isPrimitiveArray(expected) && expected.length > 0) {
-        const ph = expected.map(() => "?").join(", ");
-        if (isJsonObjectId) {
-          return { sql: `${objectIdExpr} IN (${ph})`, params: expected };
-        }
-        return { sql: `${col} IN (${ph})`, params: expected };
-      }
-      return null;
     case "notIn":
-      if (isPrimitiveArray(expected) && expected.length > 0) {
-        if (isJsonObjectId) {
-          const ph = expected.map(() => "?").join(", ");
-          return { sql: `${objectIdExpr} NOT IN (${ph})`, params: expected };
-        }
-        if (isJsonArray) {
-          // For JSON array columns: none of the specified values appear in the array
-          const ph = expected.map(() => "?").join(", ");
-          return {
-            sql: `NOT EXISTS (SELECT 1 FROM json_each(${col}) WHERE value IN (${ph}))`,
-            params: expected,
-          };
-        }
-        const ph = expected.map(() => "?").join(", ");
-        return { sql: `${col} NOT IN (${ph})`, params: expected };
-      }
-      return null;
-
-    // --- JSON array operators (links/gallery columns stored as JSON arrays) ---
     case "allIn":
-      if (isPrimitiveArray(expected) && expected.length > 0) {
-        const ph = expected.map(() => "?").join(", ");
+    case "anyIn": {
+      if (!isPrimitiveArray(expected) || expected.length === 0) return null;
+      const { sql, params } = bindList(expected);
+      if (op === "allIn") {
         return {
-          sql: `(SELECT COUNT(DISTINCT ${arrayObjectIdExpr}) FROM json_each(${col}) WHERE ${arrayObjectIdExpr} IN (${ph})) = ?`,
-          params: [...expected, expected.length],
+          sql: `(SELECT COUNT(DISTINCT ${arrayObjectIdExpr}) FROM json_each(${col}) WHERE ${arrayObjectIdExpr} IN (${sql})) = ?`,
+          params: [...params, expected.length],
         };
       }
-      return null;
-    case "anyIn":
-      if (isPrimitiveArray(expected) && expected.length > 0) {
-        const ph = expected.map(() => "?").join(", ");
+      if (op === "anyIn" || (op === "notIn" && isJsonArray)) {
+        const negation = op === "notIn" ? "NOT " : "";
+        const member = op === "notIn" ? "value" : arrayObjectIdExpr;
         return {
-          sql: `EXISTS (SELECT 1 FROM json_each(${col}) WHERE ${arrayObjectIdExpr} IN (${ph}))`,
-          params: expected,
+          sql: `${negation}EXISTS (SELECT 1 FROM json_each(${col}) WHERE ${member} IN (${sql}))`,
+          params,
         };
       }
-      return null;
+      const target = isJsonObjectId ? objectIdExpr : col;
+      return { sql: `${target} ${op === "in" ? "IN" : "NOT IN"} (${sql})`, params };
+    }
 
     // --- String matching ---
     case "matches":

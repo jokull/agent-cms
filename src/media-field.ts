@@ -16,6 +16,12 @@ export interface MediaFieldReference {
 }
 
 export function parseMediaFieldReference(value: StoredFieldValue): MediaFieldReference | null {
+  // Plain upload IDs are common in galleries. Avoid a failed JSON decode
+  // per image, while still accepting encoded references and JSON scalars.
+  if (isString(value) && /^[a-z0-9_-]+$/i.test(value)
+      && value !== "null" && value !== "true" && value !== "false" && Number.isNaN(Number(value))) {
+    return { uploadId: value };
+  }
   const parsed = decodeJsonIfString(value);
   if (isString(parsed)) {
     return parsed.length > 0 ? { uploadId: parsed } : null;

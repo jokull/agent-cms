@@ -1,3 +1,4 @@
+import { isString } from "../dynamic/row-types.js";
 import { GraphQLError, Kind, parse, type DocumentNode, type FragmentDefinitionNode, type OperationDefinitionNode, type SelectionSetNode } from "graphql";
 
 export interface QueryLimitOptions {
@@ -87,10 +88,10 @@ function isIntrospectionQuery(document: DocumentNode): boolean {
   );
 }
 
-export function enforceQueryLimits(query: string, options: QueryLimitOptions): GraphQLError[] {
+export function enforceQueryLimits(query: string | DocumentNode, options: QueryLimitOptions): GraphQLError[] {
   let document: DocumentNode;
   try {
-    document = parse(query);
+    document = isString(query) ? parse(query) : query;
   } catch {
     return [];
   }

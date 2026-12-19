@@ -3,6 +3,7 @@ import { Effect } from "effect";
 import { SqlClient } from "effect/unstable/sql";
 import { SqliteClient } from "@effect/sql-sqlite-node";
 import { runMigrations } from "./migrate.js";
+import { ensureSchema } from "../src/migrations.js";
 
 // Pure @effect/sql test layer — no Drizzle needed
 const TestSqlLayer = SqliteClient.layer({ filename: ":memory:" });
@@ -12,6 +13,22 @@ function run<A, E>(effect: Effect.Effect<A, E, SqlClient.SqlClient>) {
 }
 
 describe("@effect/sql with system table migrations", () => {
+  it("allows setup to backfill model-specific indexes after the static SQL migrations", async () => {
+    await run(Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      yield* runMigrations();
+      yield* sql.unsafe(`INSERT INTO models (id, name, api_key, created_at, updated_at)
+        VALUES ('m', 'Post', 'post', datetime('now'), datetime('now'))`);
+      yield* sql.unsafe(`INSERT INTO fields (id, model_id, label, api_key, field_type, created_at, updated_at)
+        VALUES ('f', 'm', 'Slug', 'slug', 'slug', datetime('now'), datetime('now'))`);
+      yield* sql.unsafe(`CREATE TABLE content_post (id TEXT PRIMARY KEY, _status TEXT, _published_snapshot TEXT, slug TEXT)`);
+      yield* ensureSchema();
+      yield* ensureSchema();
+      const indexes = yield* sql.unsafe<{ name: string }>('PRAGMA index_list("content_post")');
+      expect(indexes.map((index) => index.name)).toContain("idx_content_post:published:slug");
+    }));
+  });
+
   it("runs migrations and creates system tables", async () => {
     await run(
       Effect.gen(function* () {

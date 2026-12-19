@@ -56,6 +56,10 @@ async function runQuery(entry, iteration) {
   } catch {
     parsed = null;
   }
+  if (!response.ok || !parsed?.data || parsed.errors?.length) {
+    const reason = parsed?.errors?.[0]?.message ?? `HTTP ${response.status} without GraphQL data`;
+    throw new Error(`${entry.name} (${iteration}): ${reason}`);
+  }
 
   return {
     iteration,
@@ -64,8 +68,8 @@ async function runQuery(entry, iteration) {
     durationMs: Number((t1 - t0).toFixed(3)),
     responseBytes: Buffer.byteLength(text),
     errorCount: Array.isArray(parsed?.errors) ? parsed.errors.length : 0,
-    sqlStatementCount: Number(response.headers.get("X-Sql-Statement-Count") ?? "0"),
-    sqlTotalMs: Number(response.headers.get("X-Sql-Total-Ms") ?? "0"),
+    sqlStatementCount: Number(response.headers.get("X-Sql-Statement-Count") ?? response.headers.get("X-Published-Fast-Path-Sql-Count") ?? "0"),
+    sqlTotalMs: Number(response.headers.get("X-Sql-Total-Ms") ?? response.headers.get("X-Published-Fast-Path-Sql-Total-Ms") ?? "0"),
   };
 }
 

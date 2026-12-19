@@ -13,17 +13,20 @@
  * per request context (see `asset-loader.ts` for the rc.109 construction
  * facts).
  */
+import { bindList } from "../sql-util.js";
 import { Effect, Exit, Request, RequestResolver } from "effect";
-import { isString, type StoredFieldValue } from "../dynamic/row-types.js";
+import { isString } from "../dynamic/row-types.js";
 import { SqlClient } from "effect/unstable/sql";
 import type { GqlContext, ReverseRef } from "./gql-types.js";
 import type { DynamicRow } from "../dynamic/row-types.js";
-import { decodeJsonIfString } from "../json.js";
+import { decodeJsonString, encodeJson } from "../json.js";
+import { publishedFieldSql } from "../dynamic/tables.js";
 import { decodeSnapshot, deserializeRecord } from "../dynamic/decode.js";
 
 type RunSql = <A>(effect: Effect.Effect<A, unknown, SqlClient.SqlClient>) => Promise<A>;
 
 interface ReverseRefLoaderParams {
+  kind: "count" | "records";
   runSql: RunSql;
   context?: GqlContext;
   loaderKey: string;
@@ -41,10 +44,12 @@ interface ReverseRefLoaderParams {
 /** The batch-relevant subset of the params, shared by every request in a key. */
 type ReverseRefBatchParams = Omit<ReverseRefLoaderParams, "context" | "loaderKey" | "parentId">;
 
-/** A single reverse-reference lookup: the source rows referencing one parent. */
+type ReverseRefResult = DynamicRow[] | { count: number };
+
+/** A single reverse-reference lookup for one parent. */
 export class GetReverseRefs extends Request.Class<
   { readonly parentId: string },
-  DynamicRow[],
+  ReverseRefResult,
   unknown
 > {}
 
@@ -53,34 +58,31 @@ export type ReverseRefResolver = RequestResolver.RequestResolver<GetReverseRefs>
 /** Per-request resolver cache, keyed by the caller's loaderKey. */
 const resolverCache = new WeakMap<GqlContext, Map<string, Promise<ReverseRefResolver>>>();
 
-function buildRefConditionsForSingleParent(sourceRefs: readonly ReverseRef[]) {
-  const conditions: string[] = [];
-  for (const ref of sourceRefs) {
-    if (ref.fieldType === "link") {
-      conditions.push(`"${ref.fieldApiKey}" = ?`);
-    } else {
-      conditions.push(`EXISTS (SELECT 1 FROM json_each("${ref.fieldApiKey}") WHERE value = ?)`);
-    }
-  }
-  return conditions;
+function buildWhere(params: ReverseRefBatchParams, comparison: string) {
+  const conditions = params.sourceRefs.map((ref) => {
+    const column = params.includeDrafts ? `"${ref.fieldApiKey}"` : publishedFieldSql(ref.fieldApiKey);
+    return ref.fieldType === "link"
+      ? `${column} ${comparison}`
+      : `EXISTS (SELECT 1 FROM json_each(${column}) AS links WHERE links.value ${comparison})`;
+  });
+  const status = params.includeDrafts ? "" : ` AND "_status" IN ('published', 'updated')`;
+  const filter = params.filterWhere ? ` AND (${params.filterWhere})` : "";
+  return `(${conditions.join(" OR ")})${status}${filter}`;
 }
 
-function buildRefConditionsForManyParents(sourceRefs: readonly ReverseRef[], parentIds: readonly string[]) {
-  const parentIdPlaceholders = parentIds.map(() => "?").join(", ");
-  const conditions: string[] = [];
-  const params: string[] = [];
-
-  for (const ref of sourceRefs) {
-    if (ref.fieldType === "link") {
-      conditions.push(`"${ref.fieldApiKey}" IN (${parentIdPlaceholders})`);
-      params.push(...parentIds);
-    } else {
-      conditions.push(`EXISTS (SELECT 1 FROM json_each("${ref.fieldApiKey}") WHERE value IN (${parentIdPlaceholders}))`);
-      params.push(...parentIds);
-    }
-  }
-
-  return { conditions, params };
+// The reference predicates are OR'd within each count so a record that links
+// through two fields is still counted once. The indexed link case is a seek.
+async function queryCounts(params: ReverseRefBatchParams, parentIds: readonly string[]) {
+  const query = `SELECT parents.value AS parentId, (
+      SELECT COUNT(*) FROM "${params.sourceTableName}" WHERE ${buildWhere(params, "= parents.value")}
+    ) AS total FROM json_each(?) AS parents`;
+  const counts = await params.runSql(Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    return yield* sql.unsafe<{ parentId: string; total: number }>(
+      query, [...params.filterParams, encodeJson(parentIds)]
+    );
+  }));
+  return new Map(counts.map(({ parentId, total }) => [parentId, { count: total }]));
 }
 
 function decodeRows(rows: readonly DynamicRow[], includeDrafts: boolean) {
@@ -101,9 +103,7 @@ function extractMatchingParentIds(row: DynamicRow, sourceRefs: readonly ReverseR
       continue;
     }
 
-    // SAFETY: link/links cells hold a JSON string or parsed value
-    // (StoredFieldValue); the decode/array checks below validate shape.
-    const decoded = decodeJsonIfString(rawValue as StoredFieldValue);
+    const decoded = isString(rawValue) ? decodeJsonString(rawValue) : rawValue;
     if (!Array.isArray(decoded)) continue;
     for (const item of decoded) {
       if (isString(item) && parentIdSet.has(item)) {
@@ -117,17 +117,8 @@ function extractMatchingParentIds(row: DynamicRow, sourceRefs: readonly ReverseR
 
 /** One parent, no batching. Used directly when there is no request context. */
 async function querySingleParent(params: ReverseRefBatchParams & { parentId: string }) {
-  const refConditions = buildRefConditionsForSingleParent(params.sourceRefs);
-  const queryParams: unknown[] = params.sourceRefs.map(() => params.parentId);
-
-  let query = `SELECT * FROM "${params.sourceTableName}" WHERE (${refConditions.join(" OR ")})`;
-  if (!params.includeDrafts) {
-    query += ` AND "_status" IN ('published', 'updated')`;
-  }
-  if (params.filterWhere) {
-    query += ` AND ${params.filterWhere}`;
-    queryParams.push(...params.filterParams);
-  }
+  let query = `SELECT * FROM "${params.sourceTableName}" WHERE ${buildWhere(params, "= ?")}`;
+  const queryParams = [...params.sourceRefs.map(() => params.parentId), ...params.filterParams];
   if (params.orderBy) {
     query += ` ORDER BY ${params.orderBy}`;
   }
@@ -148,16 +139,55 @@ async function querySingleParent(params: ReverseRefBatchParams & { parentId: str
   return decodeRows(rows, params.includeDrafts);
 }
 
-/**
- * Build the resolver for one loaderKey. Batches all lookups in the window:
- * a single pending parent runs the LIMIT/OFFSET query; multiple parents run
- * one OR'd query and bucket rows back (deduping shared rows per parent).
- */
+// For one indexed link, a correlated LIMIT can stop as soon as each page is
+// full. Pass all parent IDs in one binding and expand just the selected IDs
+// before fetching full records. Sorting by the array offsets preserves ties.
+function buildLinkPagesQuery(params: ReverseRefBatchParams, parentIds: string[]) {
+  const table = `"${params.sourceTableName}"`;
+  const order = params.orderBy ? ` ORDER BY ${params.orderBy}, _rowid_` : "";
+  return {
+    query: `SELECT source.* FROM json_each(?) AS parents
+      CROSS JOIN json_each((
+        SELECT json_group_array(id) FROM (
+          SELECT id FROM ${table}
+          WHERE ${buildWhere(params, "= parents.value")}${order}
+          LIMIT ? OFFSET ?
+        )
+      )) AS page
+      CROSS JOIN ${table} AS source ON source.id = page.value
+      ORDER BY parents.key, page.key`,
+    queryParams: [encodeJson(parentIds), ...params.filterParams, params.first, params.skip],
+  };
+}
+
+function buildBatchQuery(params: ReverseRefBatchParams, parentIds: string[]) {
+  const ref = params.sourceRefs[0];
+  if (params.sourceRefs.length === 1 && ref.fieldType === "link" && params.first >= 0) {
+    return { ...buildLinkPagesQuery(params, parentIds), paged: true };
+  }
+
+  const ids = bindList(parentIds);
+  const where = buildWhere(params, `IN (${ids.sql})`);
+  const queryParams = [...params.sourceRefs.flatMap(() => ids.params), ...params.filterParams];
+  let query = `SELECT * FROM "${params.sourceTableName}" WHERE ${where}`;
+  if (params.orderBy) query += ` ORDER BY ${params.orderBy}`;
+  return { query, queryParams, paged: false };
+}
+
+/** Batch one window of requests, deduplicating rows shared by multiple links. */
 export function buildReverseRefResolver(
   params: ReverseRefBatchParams,
 ): Effect.Effect<ReverseRefResolver, unknown> {
   return RequestResolver.make<GetReverseRefs>(
     Effect.fn(function* (entries) {
+      if (params.kind === "count") {
+        const ids = entries.map((entry) => entry.request.parentId);
+        const counts = yield* Effect.tryPromise(() => queryCounts(params, ids));
+        for (const entry of entries) {
+          entry.completeUnsafe(Exit.succeed(counts.get(entry.request.parentId) ?? { count: 0 }));
+        }
+        return;
+      }
       if (entries.length === 1) {
         const [entry] = entries;
         const result = yield* Effect.tryPromise(() =>
@@ -169,20 +199,7 @@ export function buildReverseRefResolver(
 
       const parentIds = entries.map((entry) => entry.request.parentId);
       const parentIdSet = new Set(parentIds);
-      const { conditions, params: refParams } = buildRefConditionsForManyParents(params.sourceRefs, parentIds);
-      const queryParams: unknown[] = [...refParams];
-
-      let query = `SELECT * FROM "${params.sourceTableName}" WHERE (${conditions.join(" OR ")})`;
-      if (!params.includeDrafts) {
-        query += ` AND "_status" IN ('published', 'updated')`;
-      }
-      if (params.filterWhere) {
-        query += ` AND ${params.filterWhere}`;
-        queryParams.push(...params.filterParams);
-      }
-      if (params.orderBy) {
-        query += ` ORDER BY ${params.orderBy}`;
-      }
+      const { query, queryParams, paged } = buildBatchQuery(params, parentIds);
 
       const rows = yield* Effect.tryPromise(() =>
         params.runSql(
@@ -213,7 +230,8 @@ export function buildReverseRefResolver(
       }
 
       for (const entry of entries) {
-        const result = (buckets.get(entry.request.parentId) ?? []).slice(params.skip, params.skip + params.first);
+        const bucket = buckets.get(entry.request.parentId) ?? [];
+        const result = paged ? bucket : bucket.slice(params.skip, params.skip + params.first);
         entry.completeUnsafe(Exit.succeed(result));
       }
     }),
@@ -246,9 +264,13 @@ function getResolver(
 }
 
 /** Load the source rows referencing one parent, batched with siblings. */
-export async function loadReverseRefs(params: ReverseRefLoaderParams): Promise<DynamicRow[]> {
+export async function loadReverseRefs(params: ReverseRefLoaderParams): Promise<ReverseRefResult> {
   const resolver = await getResolver(params);
-  if (!resolver) return querySingleParent(params);
+  if (!resolver) {
+    if (params.kind === "records") return querySingleParent(params);
+    const counts = await queryCounts(params, [params.parentId]);
+    return counts.get(params.parentId) ?? { count: 0 };
+  }
 
   return Effect.runPromise(
     Effect.request(new GetReverseRefs({ parentId: params.parentId }), resolver),

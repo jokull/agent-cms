@@ -1,3 +1,4 @@
+import { bindList } from "../sql-util.js";
 import { isObjectRecord, isString, type StoredFieldValue } from "../dynamic/row-types.js";
 import { Effect } from "effect";
 
@@ -33,14 +34,15 @@ export async function batchFetchRecords(params: {
   includeDrafts: boolean;
 }): Promise<Map<string, DynamicRow>> {
   if (params.ids.length === 0) return new Map();
-  const placeholders = params.ids.map(() => "?").join(", ");
+  const batch = bindList(params.ids);
+  const status = params.includeDrafts ? "" : ` AND "_status" IN ('published', 'updated')`;
   const typeName = params.typeNames.get(params.tableApiKey);
   const rows = await params.runSql(
     Effect.gen(function* () {
       const sql = yield* SqlClient.SqlClient;
       return yield* sql.unsafe<DynamicRow>(
-        `SELECT * FROM "${contentTableName(params.tableApiKey)}" WHERE id IN (${placeholders})`,
-        params.ids
+        `SELECT * FROM "${contentTableName(params.tableApiKey)}" WHERE id IN (${batch.sql})${status}`,
+        batch.params,
       );
     })
   );

@@ -156,36 +156,38 @@ export function createWebHandler(sqlLayer: Layer.Layer<SqlClient.SqlClient>, opt
   ).handler;
 
   // Lazy-import handlers to avoid circular deps
-  let graphqlInstance: {
-    handle: (req: Request) => Promise<Response>;
-    getSchema: () => Promise<import("graphql").GraphQLSchema>;
-    invalidateSchema: () => void;
-    execute: (
-      query: string,
-      variables?: DynamicRow,
-      context?: { includeDrafts?: boolean; excludeInvalid?: boolean }
-    ) => Promise<{ data: unknown; errors?: ReadonlyArray<{ message: string }> }>;
-  } | null = null;
+  type GraphQLHandler = ReturnType<typeof import("../graphql/handler.js").createGraphQLHandler>;
+  let graphqlInstance: GraphQLHandler | null = null;
+  let graphqlInitialization: Promise<GraphQLHandler> | null = null;
   let mcpHandler: ((req: Request) => Promise<Response>) | null = null;
-  let graphqlModulePromise: Promise<typeof import("../graphql/handler.js")> | null = null;
   let mcpEditorHandler: ((req: Request) => Promise<Response>) | null = null;
 
   function invalidateGraphqlSchemaCache() {
-    if (graphqlInstance) graphqlInstance.invalidateSchema();
+    void graphqlInstance?.invalidateSchema();
   }
 
-  async function getGraphqlInstance() {
-    if (!graphqlInstance) {
-      if (!graphqlModulePromise) {
-        graphqlModulePromise = import("../graphql/handler.js");
-      }
-      const module = await graphqlModulePromise;
-      graphqlInstance = module.createGraphQLHandler(sqlLayer, {
-        assetBaseUrl: options?.assetBaseUrl,
-        isProduction: options?.isProduction,
+  // Both entry points share the in-flight initialization, including the
+  // handler's metadata cache, even if several requests arrive on a cold isolate.
+  function getGraphqlInstance(timing?: { importMs: number; initMs: number }) {
+    if (graphqlInstance) return graphqlInstance;
+    if (!graphqlInitialization) {
+      const startedAt = performance.now();
+      graphqlInitialization = import("../graphql/handler.js").then((module) => {
+        const importedAt = performance.now();
+        graphqlInstance = module.createGraphQLHandler(sqlLayer, {
+          assetBaseUrl: options?.assetBaseUrl,
+          isProduction: options?.isProduction,
+        });
+        if (timing) {
+          timing.importMs = importedAt - startedAt;
+          timing.initMs = performance.now() - importedAt;
+        }
+        return graphqlInstance;
+      }).finally(() => {
+        graphqlInitialization = null;
       });
     }
-    return graphqlInstance;
+    return graphqlInitialization;
   }
 
   async function runScheduledTransitions(now = DateTime.nowUnsafe()) {
@@ -212,10 +214,11 @@ export function createWebHandler(sqlLayer: Layer.Layer<SqlClient.SqlClient>, opt
     );
   }
 
-  /** Add CORS headers to a response */
-  function withCors(response: Response, request: Request): Response {
+  /** Add the request ID and CORS headers in one response wrapper. */
+  function withResponseHeaders(response: Response, request: Request, requestId: string): Response {
     const origin = request.headers.get("Origin") ?? "*";
     const headers = new Headers(response.headers);
+    headers.set("x-request-id", requestId);
     headers.set("Access-Control-Allow-Origin", origin);
     headers.set("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS");
     headers.set("Access-Control-Allow-Headers", "Content-Type, Authorization, X-Include-Drafts, X-Exclude-Invalid, X-Filename, X-Requested-With, Accept, User-Agent, X-Preview-Token");
@@ -306,14 +309,7 @@ export function createWebHandler(sqlLayer: Layer.Layer<SqlClient.SqlClient>, opt
     const startedAt = performance.now();
 
     const finish = (response: Response) => {
-      const corsResponse = withCors(response, instrumentedRequest);
-      const responseHeaders = new Headers(corsResponse.headers);
-      responseHeaders.set("x-request-id", requestId);
-      const wrapped = new Response(corsResponse.body, {
-        status: corsResponse.status,
-        statusText: corsResponse.statusText,
-        headers: responseHeaders,
-      });
+      const wrapped = withResponseHeaders(response, instrumentedRequest, requestId);
       const durationMs = performance.now() - startedAt;
       if (wrapped.status >= 500 || instrumentedRequest.url.includes("/api/assets/")) {
         const logFields = {
@@ -560,36 +556,17 @@ export function createWebHandler(sqlLayer: Layer.Layer<SqlClient.SqlClient>, opt
       // Route /graphql to Yoga
       if (url.pathname === "/graphql") {
         const traceEnabled = instrumentedRequest.headers.get("X-Bench-Trace") === "1" || instrumentedRequest.headers.get("X-Debug-Sql") === "true";
-        let graphqlImportMs = 0;
-        let graphqlInitMs = 0;
-        let graphqlImportCache: "hit" | "miss" = "hit";
-        let graphqlInitCache: "hit" | "miss" = "hit";
-        if (!graphqlInstance) {
-          graphqlInitCache = "miss";
-          if (!graphqlModulePromise) {
-            graphqlImportCache = "miss";
-            const importStartedAt = performance.now();
-            graphqlModulePromise = import("../graphql/handler.js").then((module) => {
-              graphqlImportMs = Number((performance.now() - importStartedAt).toFixed(3));
-              return module;
-            });
-          }
-          const module = await graphqlModulePromise;
-          const initStartedAt = performance.now();
-          graphqlInstance = module.createGraphQLHandler(sqlLayer, {
-            assetBaseUrl: options?.assetBaseUrl,
-            isProduction: options?.isProduction,
-          });
-          graphqlInitMs = Number((performance.now() - initStartedAt).toFixed(3));
-        }
-        const response = await graphqlInstance.handle(instrumentedRequest);
+        const cache = graphqlInstance || graphqlInitialization ? "hit" : "miss";
+        const timing = { importMs: 0, initMs: 0 };
+        const instance = await getGraphqlInstance(timing);
+        const response = await instance.handle(instrumentedRequest);
         if (!traceEnabled) return finish(response);
 
         const headers = new Headers(response.headers);
-        headers.set("X-Cms-Graphql-Import-Ms", graphqlImportMs.toFixed(3));
-        headers.set("X-Cms-Graphql-Import-Cache", graphqlImportCache);
-        headers.set("X-Cms-Graphql-Init-Ms", graphqlInitMs.toFixed(3));
-        headers.set("X-Cms-Graphql-Init-Cache", graphqlInitCache);
+        headers.set("X-Cms-Graphql-Import-Ms", timing.importMs.toFixed(3));
+        headers.set("X-Cms-Graphql-Import-Cache", cache);
+        headers.set("X-Cms-Graphql-Init-Ms", timing.initMs.toFixed(3));
+        headers.set("X-Cms-Graphql-Init-Cache", cache);
         return finish(new Response(response.body, {
           status: response.status,
           statusText: response.statusText,

@@ -39,12 +39,12 @@
     "name": "posts_filter_category_published",
     "includeDrafts": false,
     "variables": { "categoryId": "__CATEGORY_ID__:engineering", "first": 20 },
-    "query": "query BenchPostsByCategory($categoryId: ID!, $first: Int) { allPosts(first: $first, filter: { category: { eq: $categoryId } }, orderBy: [publishedDate_DESC]) { id title slug category { id name } author { id name } } _allPostsMeta(filter: { category: { eq: $categoryId } }) { count } }"
+    "query": "query BenchPostsByCategory($categoryId: ItemId!, $first: Int) { allPosts(first: $first, filter: { category: { eq: $categoryId } }, orderBy: [publishedDate_DESC]) { id title slug category { id name } author { id name } } _allPostsMeta(filter: { category: { eq: $categoryId } }) { count } }"
   },
   {
     "name": "posts_filter_category_preview",
     "includeDrafts": true,
     "variables": { "categoryId": "__CATEGORY_ID__:engineering", "first": 20 },
-    "query": "query BenchPostsByCategory($categoryId: ID!, $first: Int) { allPosts(first: $first, filter: { category: { eq: $categoryId } }, orderBy: [publishedDate_DESC]) { id title slug category { id name } author { id name } } _allPostsMeta(filter: { category: { eq: $categoryId } }) { count } }"
+    "query": "query BenchPostsByCategory($categoryId: ItemId!, $first: Int) { allPosts(first: $first, filter: { category: { eq: $categoryId } }, orderBy: [publishedDate_DESC]) { id title slug category { id name } author { id name } } _allPostsMeta(filter: { category: { eq: $categoryId } }) { count } }"
   }
 ]

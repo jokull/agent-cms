@@ -5,24 +5,26 @@
  * Uses the CMS REST API on localhost:8787.
  */
 
-const BASE = process.env.CMS_URL ?? "http://localhost:8787";
-const EXTRA_POST_COUNT = Number(process.env.EXTRA_POST_COUNT ?? "24");
+import { pathToFileURL } from "node:url";
 
-async function api(method: string, path: string, body?: unknown) {
-  const res = await fetch(`${BASE}${path}`, {
-    method,
-    headers: { "Content-Type": "application/json" },
-    ...(body ? { body: JSON.stringify(body) } : {}),
-  });
-  if (!res.ok && res.status !== 409) {
-    const text = await res.text();
-    throw new Error(`${method} ${path} → ${res.status}: ${text}`);
+export async function seedBlog(
+  send: (request: Request) => Promise<Response>,
+  base: string,
+  extraPostCount: number,
+) {
+  async function api(method: string, path: string, body?: unknown) {
+    const res = await send(new Request(`${base}${path}`, {
+      method,
+      headers: { "Content-Type": "application/json" },
+      ...(body ? { body: JSON.stringify(body) } : {}),
+    }));
+    if (!res.ok && res.status !== 409) {
+      const text = await res.text();
+      throw new Error(`${method} ${path} → ${res.status}: ${text}`);
+    }
+    return res.json();
   }
-  return res.json();
-}
-
-async function seed() {
-  console.log(`Seeding CMS at ${BASE}...`);
+  console.log(`Seeding CMS at ${base}...`);
 
   // --- Models ---
 
@@ -932,7 +934,7 @@ async function seed() {
   ];
 
   const extraPosts = [];
-  for (let i = 0; i < EXTRA_POST_COUNT; i++) {
+  for (let i = 0; i < extraPostCount; i++) {
     const topic = bulkTopics[i % bulkTopics.length];
     const month = String((i % 12) + 1).padStart(2, "0");
     const day = String((i % 27) + 1).padStart(2, "0");
@@ -1028,9 +1030,13 @@ async function seed() {
   console.log(
     '  "letting AI handle publishing" → 0 FTS results (post about delegation uses "governance" not "handle")'
   );
+  return { categoryId: String(catEngineering.id), postCount: 6 + extraPosts.length };
 }
 
-seed().catch((e) => {
-  console.error(e);
-  process.exit(1);
-});
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  const base = process.env.CMS_URL ?? "http://localhost:8787";
+  seedBlog(fetch, base, Number(process.env.EXTRA_POST_COUNT ?? "24")).catch((e) => {
+    console.error(e);
+    process.exit(1);
+  });
+}

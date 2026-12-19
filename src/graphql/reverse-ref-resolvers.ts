@@ -1,12 +1,10 @@
-import { isNumber, isObjectRecord, isString, type StoredFieldValue } from "../dynamic/row-types.js";
+import { isNumber, isObjectRecord, isString } from "../dynamic/row-types.js";
 /**
  * Build reverse reference fields and resolvers.
  * For each target model with incoming link/links references, add _allReferencing<Source>s fields.
  */
-import { Effect } from "effect";
 
-import { contentTableName } from "../dynamic/tables.js";
-import { SqlClient } from "effect/unstable/sql";
+import { contentTableName, publishedFieldSql } from "../dynamic/tables.js";
 import { getLinkTargets, getLinksTargets } from "../db/validators.js";
 import { compileFilterToSql, compileOrderBy, type FilterCompilerOpts } from "./filter-compiler.js";
 import type { ModelRow, ParsedFieldRow } from "../db/row-types.js";
@@ -58,7 +56,7 @@ export function buildReverseRefs(
 /**
  * Build reverse reference resolvers and extend target type SDL.
  */
-function getThroughFieldApiKeys(through: StoredFieldValue): readonly string[] | undefined {
+function getThroughFieldApiKeys(through: DynamicRow["through"]): readonly string[] | undefined {
   if (!isObjectRecord(through)) return undefined;
   const fields = through.fields;
   if (!Array.isArray(fields)) return undefined;
@@ -123,18 +121,22 @@ export function buildReverseRefResolvers(
       // oxlint-disable-next-line typescript-eslint/no-unnecessary-condition
       if (!resolvers[targetTypeName]) resolvers[targetTypeName] = {};
 
-      (resolvers[targetTypeName])[fieldName] = async (parent: DynamicRow, args: DynamicRow, context: GqlContext) => {
+      const fieldNameMap = Object.fromEntries(sourceCamelToSnake);
+      const publishedFields = Object.fromEntries(
+        sourceFields.map((field) => [toCamelCase(field.api_key), publishedFieldSql(field.api_key)])
+      );
+      const resolveReverse = (kind: "records" | "count") => async (
+        parent: DynamicRow, args: DynamicRow, context: GqlContext
+      ) => {
         if (isString(args.locale)) context.locale = args.locale;
         if (Array.isArray(args.fallbackLocales)) {
           context.fallbackLocales = args.fallbackLocales.filter((value): value is string => isString(value));
         }
-        // SAFETY: the `through` GraphQL input is a plain object of field names
-        // (StoredFieldValue); the guard validates its shape at runtime.
-        const throughFieldNames = getThroughFieldApiKeys(args.through as StoredFieldValue);
+        const throughFieldNames = getThroughFieldApiKeys(args.through);
         const filteredSourceRefs = throughFieldNames && throughFieldNames.length > 0
           ? sourceRefs.filter((ref) => throughFieldNames.includes(toCamelCase(ref.fieldApiKey)))
           : sourceRefs;
-        if (filteredSourceRefs.length === 0) return [];
+        if (filteredSourceRefs.length === 0) return kind === "records" ? [] : { count: 0 };
 
         const includeDrafts = context.includeDrafts ?? false;
         const filterLocale = isString(args.locale)
@@ -142,7 +144,8 @@ export function buildReverseRefResolvers(
           : (context.locale ?? defaultLocale ?? undefined);
         const filterOpts: FilterCompilerOpts = {
           fieldIsLocalized: (fName) => sourceLocalizedCamelKeys.has(fName),
-          fieldNameMap: Object.fromEntries(sourceCamelToSnake),
+          fieldNameMap,
+          fieldSqlExprMap: includeDrafts ? undefined : publishedFields,
           localizedDbColumns: sourceFields.filter((sf) => sf.localized).map((sf) => sf.api_key),
           jsonArrayFields: sourceJsonArrayFields,
           locale: filterLocale ?? undefined,
@@ -158,6 +161,7 @@ export function buildReverseRefResolvers(
         const skip = isNumber(args.skip) && args.skip > 0 ? args.skip : 0;
         const parentId = isString(parent.id) ? parent.id : String(parent.id);
         const loaderKey = JSON.stringify({
+          kind,
           sourceTableName,
           targetApiKey,
           sourceApiKey,
@@ -172,6 +176,7 @@ export function buildReverseRefResolvers(
         });
 
         return loadReverseRefs({
+          kind,
           runSql,
           context,
           loaderKey,
@@ -187,66 +192,8 @@ export function buildReverseRefResolvers(
         });
       };
 
-      (resolvers[targetTypeName])[metaFieldName] = async (parent: DynamicRow, args: DynamicRow, context: GqlContext) => {
-        if (isString(args.locale)) context.locale = args.locale;
-        if (Array.isArray(args.fallbackLocales)) {
-          context.fallbackLocales = args.fallbackLocales.filter((value): value is string => isString(value));
-        }
-        // SAFETY: the `through` GraphQL input is a plain object of field names
-        // (StoredFieldValue); the guard validates its shape at runtime.
-        const throughFieldNames = getThroughFieldApiKeys(args.through as StoredFieldValue);
-        const filteredSourceRefs = throughFieldNames && throughFieldNames.length > 0
-          ? sourceRefs.filter((ref) => throughFieldNames.includes(toCamelCase(ref.fieldApiKey)))
-          : sourceRefs;
-        if (filteredSourceRefs.length === 0) return { count: 0 };
-
-        const includeDrafts = context.includeDrafts ?? false;
-        const filterLocale = isString(args.locale)
-          ? args.locale
-          : (context.locale ?? defaultLocale ?? undefined);
-        const filterOpts: FilterCompilerOpts = {
-          fieldIsLocalized: (fName) => sourceLocalizedCamelKeys.has(fName),
-          fieldNameMap: Object.fromEntries(sourceCamelToSnake),
-          localizedDbColumns: sourceFields.filter((sf) => sf.localized).map((sf) => sf.api_key),
-          jsonArrayFields: sourceJsonArrayFields,
-          locale: filterLocale ?? undefined,
-        };
-        const filterArg = isObjectRecord(args.filter) ? args.filter : undefined;
-        const compiled = compileFilterToSql(filterArg, filterOpts);
-        const parentId = isString(parent.id) ? parent.id : String(parent.id);
-
-        const refConditions: string[] = [];
-        const queryParams: unknown[] = [];
-        for (const ref of filteredSourceRefs) {
-          if (ref.fieldType === "link") {
-            refConditions.push(`"${ref.fieldApiKey}" = ?`);
-            queryParams.push(parentId);
-            continue;
-          }
-          refConditions.push(`EXISTS (SELECT 1 FROM json_each("${ref.fieldApiKey}") WHERE value = ?)`);
-          queryParams.push(parentId);
-        }
-
-        if (refConditions.length === 0) return { count: 0 };
-
-        let query = `SELECT COUNT(DISTINCT id) AS count FROM "${sourceTableName}" WHERE (${refConditions.join(" OR ")})`;
-        if (!includeDrafts) {
-          query += ` AND "_status" IN ('published', 'updated')`;
-        }
-        if (compiled?.where) {
-          query += ` AND ${compiled.where}`;
-          queryParams.push(...compiled.params);
-        }
-
-        const rows = await runSql(
-          Effect.gen(function* () {
-            const sql = yield* SqlClient.SqlClient;
-            return yield* sql.unsafe<{ count: number | string }>(query, queryParams);
-          })
-        );
-        const rawCount = rows[0].count;
-        return { count: isNumber(rawCount) ? rawCount : Number(rawCount) };
-      };
+      resolvers[targetTypeName][fieldName] = resolveReverse("records");
+      resolvers[targetTypeName][metaFieldName] = resolveReverse("count");
     }
 
     if (extendFields.length > 0) {

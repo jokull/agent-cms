@@ -1,14 +1,11 @@
-/**
- * Embedded schema migrations — runs automatically on first request.
- * The project is still pre-deployment, so the full schema lives in a single genesis migration.
- */
+/** Embedded schema migrations applied by POST /api/setup. */
 import { Effect } from "effect";
-import { SqlClient } from "effect/unstable/sql";
+import { SqlClient, type SqlError } from "effect/unstable/sql";
+import { backfillPublishedLookupIndexes } from "./schema-engine/sql-ddl.js";
 
-interface Migration {
-  readonly version: number;
-  readonly statements: readonly string[];
-}
+type Migration =
+  | { readonly version: number; readonly statements: readonly string[] }
+  | { readonly version: number; readonly run: () => Effect.Effect<void, SqlError.SqlError, SqlClient.SqlClient> };
 
 const MIGRATIONS: readonly Migration[] = [
   {
@@ -167,6 +164,8 @@ const MIGRATIONS: readonly Migration[] = [
       `ALTER TABLE "assets" ADD COLUMN "image_delivery_base" text`,
     ],
   },
+  // Content table and field names depend on the installed models.
+  { version: 5, run: backfillPublishedLookupIndexes },
 ];
 
 /**
@@ -192,8 +191,10 @@ export function ensureSchema() {
     // Run pending migrations
     for (const migration of MIGRATIONS) {
       if (appliedSet.has(migration.version)) continue;
-      for (const stmt of migration.statements) {
-        yield* sql.unsafe(stmt);
+      if ("run" in migration) {
+        yield* migration.run();
+      } else {
+        for (const stmt of migration.statements) yield* sql.unsafe(stmt);
       }
       yield* sql.unsafe(
         "INSERT INTO _cms_migrations (version) VALUES (?)",

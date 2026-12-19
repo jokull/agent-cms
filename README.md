@@ -45,10 +45,13 @@ brand-new deployment.
 - **Re-run it after upgrading the `agent-cms` package.** New versions ship additional migrations,
   and setup applies only the pending ones.
 
-The migrations are embedded in the Worker bundle, so there is nothing to copy out of
-`node_modules`. The equivalent `.sql` files also ship in the package under `migrations/` if you
-prefer to drive them yourself with `wrangler d1 migrations apply` — both paths produce the same
-schema, so pick one.
+The Worker includes the migrations. Setup also builds indexes for published slug and link
+filters on existing models. The index definitions depend on your field names.
+
+If you manage D1 with the static files in `migrations/`, apply them through
+`0004_track_static_migrations.sql` **before** calling `POST /api/setup`. That file records
+the earlier migrations so setup can build the indexes without replaying any `ALTER TABLE`.
+New models get the indexes as you add fields.
 
 ## Interfaces
 

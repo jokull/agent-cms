@@ -13,3 +13,12 @@ export function contentTableName(modelApiKey: string): string {
   }
   return `content_${modelApiKey}`;
 }
+
+/** Keep the read expression identical to the SQLite published lookup index. */
+export function publishedFieldSql(fieldApiKey: string, tableAlias?: string): string {
+  if (!/^[a-z][a-z0-9_]*$/.test(fieldApiKey)) {
+    throw new Error(`Invalid published field api_key: ${JSON.stringify(fieldApiKey)}`);
+  }
+  const prefix = tableAlias ? `${tableAlias}.` : "";
+  return `json_extract(${prefix}"_published_snapshot", '$.${fieldApiKey}')`;
+}

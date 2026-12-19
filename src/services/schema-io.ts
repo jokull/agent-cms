@@ -210,6 +210,7 @@ export const importSchema = Effect.fn("importSchema")(function* (s: ImportSchema
       model.fields.map((field) => ({
         apiKey: field.apiKey,
         fieldType: isFieldType(field.fieldType) ? field.fieldType : "string",
+        localized: field.localized,
       })),
       {
         sortable: model.sortable,

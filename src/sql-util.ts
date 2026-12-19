@@ -57,3 +57,33 @@ export function buildPatternMatch(
 export function likeContains(value: string): string {
   return `%${escapeLike(value)}%`;
 }
+
+/** D1 caps a statement at 100 bindings, shared by all roots and filters.
+ * Keep tiny IN lists inline and pass larger sets as a single JSON array. */
+export function bindList(values: readonly (string | number | boolean | null)[]) {
+  if (values.length === 0 || values.length > 2) {
+    return { sql: "SELECT value FROM json_each(?)", params: [JSON.stringify(values)] };
+  }
+  return {
+    sql: values.map(() => "?").join(", "),
+    params: values.map((value) => value === true ? 1 : value === false ? 0 : value),
+  };
+}
+
+/**
+ * D1 allows 127 arguments per SQLite function. Append fields beyond the
+ * first 63 with json_set, which preserves explicit nulls. Keys are GraphQL
+ * names or field API keys, expressions are generated SQL.
+ */
+export function jsonObjectSql(fields: readonly [key: string, expression: string][]) {
+  const width = 63;
+  let result = "";
+  for (let start = 0; start < fields.length; start += width) {
+    const parts = fields.slice(start, start + width).map(([key, expression]) => {
+      const name = key.replaceAll("'", "''");
+      return `'${start ? "$." : ""}${name}', ${expression}`;
+    }).join(", ");
+    result = start ? `json_set(${result}, ${parts})` : `json_object(${parts})`;
+  }
+  return result || "json_object()";
+}

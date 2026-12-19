@@ -7,8 +7,7 @@ import { isBoolean, isNumber, isString, type DynamicRow, type StoredFieldValue }
 import { GraphQLScalarType, Kind } from "graphql";
 import { Effect, Layer } from "effect";
 import { SqlClient } from "effect/unstable/sql";
-import type { ModelRow, FieldRow } from "../db/row-types.js";
-import { parseFieldValidators } from "../db/row-types.js";
+import { loadSchemaMetadata, type SchemaMetadata } from "./schema-metadata.js";
 import type { SchemaBuilderContext, SchemaBuilderOptions } from "./gql-types.js";
 import { toContentTypeName, toTypeName } from "./gql-utils.js";
 import { BASE_TYPE_DEFS } from "./sdl-constants.js";
@@ -67,7 +66,11 @@ const GraphQLSiteLocale = new GraphQLScalarType({
 // Re-export for handler.ts compatibility
 export type { SchemaBuilderOptions } from "./gql-types.js";
 
-export function buildGraphQLSchema(sqlLayer: Layer.Layer<SqlClient.SqlClient>, options?: SchemaBuilderOptions) {
+export function buildGraphQLSchema(
+  sqlLayer: Layer.Layer<SqlClient.SqlClient>,
+  options?: SchemaBuilderOptions,
+  metadata?: SchemaMetadata,
+) {
   /** Run an Effect requiring SqlClient, converting to Promise for GraphQL resolvers */
   function runSql<A>(effect: Effect.Effect<A, unknown, SqlClient.SqlClient>): Promise<A> {
     const startedAt = performance.now();
@@ -77,7 +80,7 @@ export function buildGraphQLSchema(sqlLayer: Layer.Layer<SqlClient.SqlClient>, o
   }
 
   return Effect.gen(function* () {
-    const sql = yield* SqlClient.SqlClient;
+    const { models, blockModels, fieldsByModelId, locales } = metadata ?? (yield* loadSchemaMetadata());
 
     // Asset URL helpers. Hosted-image rows resolve from their own delivery
     // base + image id; R2 file rows resolve against assetBaseUrl.
@@ -94,26 +97,6 @@ export function buildGraphQLSchema(sqlLayer: Layer.Layer<SqlClient.SqlClient>, o
       return `${assetBase}${assetPath}?${qs}`;
     }
 
-    // Load all models and fields with typed rows
-    const models = yield* sql.unsafe<ModelRow>("SELECT * FROM models WHERE is_block = 0 ORDER BY created_at");
-    const blockModels = yield* sql.unsafe<ModelRow>("SELECT * FROM models WHERE is_block = 1");
-    const allFields = yield* sql.unsafe<FieldRow>("SELECT * FROM fields ORDER BY position");
-
-    // Group fields by model, parsing validators
-    const fieldsByModelId = new Map<string, ReturnType<typeof parseFieldValidators>[]>();
-    for (const f of allFields) {
-      const list = fieldsByModelId.get(f.model_id) ?? [];
-      list.push(parseFieldValidators(f));
-      fieldsByModelId.set(f.model_id, list);
-    }
-
-    // Index creation/backfills happen during migrations and schema mutation flows.
-    // Keep GraphQL schema construction read-only so cold requests don't pay DDL costs.
-
-    // Load locales
-    const locales = yield* sql.unsafe<{ code: string; position: number; fallback_locale_id: string | null }>(
-      "SELECT code, position, fallback_locale_id FROM locales ORDER BY position"
-    );
     const defaultLocale = locales.length > 0 ? locales[0].code : null;
 
     // Collect type names

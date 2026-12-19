@@ -86,14 +86,14 @@ export function createVersionedCache<A, Ctx = void>(
   onRebuilt?: () => void,
 ): VersionedCache<A, Ctx> {
   let cache: { version: number; value: A; builtAt: number } | null = null;
-  let rebuild: Promise<A> | null = null;
+  let refreshing: Promise<A> | null = null;
   // Generation token: a rebuild only commits its result if it is still the
   // current one. An intervening invalidate() bumps this so a stale in-flight
   // build (e.g. started before a same-isolate mutation) never caches its value.
   let generation = 0;
 
-  function doRebuild(ctx: Ctx): Promise<A> {
-    if (rebuild) return rebuild;
+  function refresh(ctx: Ctx): Promise<A> {
+    if (refreshing) return refreshing;
     const myGeneration = generation;
     // Read the shared version BEFORE loading so the stored version can never be
     // ahead of what the loaded value reflects. If a mutation lands during the
@@ -101,6 +101,11 @@ export function createVersionedCache<A, Ctx = void>(
     const promise = (async () => {
       try {
         const version = await readSchemaVersionSafe(sqlLayer);
+        // Concurrent requests share the version check even if nothing changed.
+        if (generation === myGeneration && cache?.version === version) {
+          cache.builtAt = Date.now();
+          return cache.value;
+        }
         const value = await load(ctx);
         if (generation === myGeneration) {
           cache = { version, value, builtAt: Date.now() };
@@ -108,10 +113,10 @@ export function createVersionedCache<A, Ctx = void>(
         }
         return value;
       } finally {
-        if (generation === myGeneration) rebuild = null;
+        if (generation === myGeneration) refreshing = null;
       }
     })();
-    rebuild = promise;
+    refreshing = promise;
     return promise;
   }
 
@@ -121,18 +126,11 @@ export function createVersionedCache<A, Ctx = void>(
       if (cached && Date.now() - cached.builtAt < SCHEMA_VERSION_TTL_MS) {
         return cached.value;
       }
-      if (cached) {
-        const version = await readSchemaVersionSafe(sqlLayer);
-        if (version === cached.version) {
-          cached.builtAt = Date.now();
-          return cached.value;
-        }
-      }
-      return doRebuild(ctx);
+      return refresh(ctx);
     },
     invalidate() {
       cache = null;
-      rebuild = null;
+      refreshing = null;
       generation += 1;
     },
     isPrimed() {
