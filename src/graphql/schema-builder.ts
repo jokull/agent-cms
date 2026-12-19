@@ -16,7 +16,7 @@ import { buildContentModelResolvers } from "./content-resolvers.js";
 import { buildQueryResolvers } from "./query-resolvers.js";
 import { buildReverseRefs, buildReverseRefResolvers } from "./reverse-ref-resolvers.js";
 import { buildAssetResolvers } from "./asset-resolvers.js";
-import { recordSqlMetrics } from "./sql-metrics.js";
+import { createRunSql } from "./run-sql.js";
 import { encodeJson } from "../json.js";
 import { assetUrlResolverFor } from "../media-field.js";
 
@@ -71,13 +71,7 @@ export function buildGraphQLSchema(
   options?: SchemaBuilderOptions,
   metadata?: SchemaMetadata,
 ) {
-  /** Run an Effect requiring SqlClient, converting to Promise for GraphQL resolvers */
-  function runSql<A>(effect: Effect.Effect<A, unknown, SqlClient.SqlClient>): Promise<A> {
-    const startedAt = performance.now();
-    return Effect.runPromise(effect.pipe(Effect.provide(sqlLayer), Effect.orDie)).finally(() => {
-      recordSqlMetrics(performance.now() - startedAt, { phase: "resolver" });
-    });
-  }
+  const runSql = createRunSql(sqlLayer);
 
   return Effect.gen(function* () {
     const { models, blockModels, fieldsByModelId, locales } = metadata ?? (yield* loadSchemaMetadata());

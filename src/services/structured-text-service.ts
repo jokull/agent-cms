@@ -639,7 +639,7 @@ export interface StructuredTextMaterializePlan {
   readonly fieldsByBlockApiKey: Map<string, Map<string, StructuredTextMaterializePlan>>;
 }
 
-interface MaterializeStructuredTextRequest extends MaterializeStructuredTextParams {
+export interface MaterializeStructuredTextRequest extends MaterializeStructuredTextParams {
   requestKey: string;
 }
 

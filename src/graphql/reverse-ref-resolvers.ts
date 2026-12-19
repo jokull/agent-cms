@@ -4,13 +4,13 @@ import { isNumber, isObjectRecord, isString } from "../dynamic/row-types.js";
  * For each target model with incoming link/links references, add _allReferencing<Source>s fields.
  */
 
-import { contentTableName, publishedFieldSql } from "../dynamic/tables.js";
+import { contentTableName } from "../dynamic/tables.js";
 import { getLinkTargets, getLinksTargets } from "../db/validators.js";
 import { compileFilterToSql, compileOrderBy, type FilterCompilerOpts } from "./filter-compiler.js";
 import type { ModelRow, ParsedFieldRow } from "../db/row-types.js";
 import type { SchemaBuilderContext, ReverseRef, GqlContext } from "./gql-types.js";
 import type { DynamicRow } from "../dynamic/row-types.js";
-import { toTypeName, toCamelCase } from "./gql-utils.js";
+import { toTypeName, toCamelCase, publishedFieldExpressions } from "./gql-utils.js";
 import { loadReverseRefs } from "./reverse-ref-loader.js";
 
 
@@ -122,9 +122,11 @@ export function buildReverseRefResolvers(
       if (!resolvers[targetTypeName]) resolvers[targetTypeName] = {};
 
       const fieldNameMap = Object.fromEntries(sourceCamelToSnake);
-      const publishedFields = Object.fromEntries(
-        sourceFields.map((field) => [toCamelCase(field.api_key), publishedFieldSql(field.api_key)])
+      const publishedFields = publishedFieldExpressions(sourceFields);
+      const dates = sourceFields.filter((field) =>
+        !field.localized && (field.field_type === "date" || field.field_type === "date_time")
       );
+      const defaultDate = dates.length === 1 ? dates[0].api_key : undefined;
       const resolveReverse = (kind: "records" | "count") => async (
         parent: DynamicRow, args: DynamicRow, context: GqlContext
       ) => {
@@ -155,8 +157,13 @@ export function buildReverseRefResolvers(
           ? args.orderBy.filter((value): value is string => isString(value))
           : undefined;
         const compiled = compileFilterToSql(filterArg, filterOpts);
-        const orderBy = compileOrderBy(orderByArg, filterOpts);
-        const normalizedOrderBy = orderBy ?? undefined;
+        // The editable link/date index yielded recent records first. Make
+        // that order explicit when the model has one unambiguous date.
+        const singleLink = filteredSourceRefs.length === 1 && filteredSourceRefs[0].fieldType === "link";
+        const defaultOrder = singleLink && defaultDate && kind === "records"
+          ? `${includeDrafts ? `"${defaultDate}"` : publishedFields[toCamelCase(defaultDate)]} DESC, _rowid_ ASC`
+          : undefined;
+        const normalizedOrderBy = compileOrderBy(orderByArg, filterOpts) ?? defaultOrder;
         const first = Math.min(isNumber(args.first) ? args.first : 20, 500);
         const skip = isNumber(args.skip) && args.skip > 0 ? args.skip : 0;
         const parentId = isString(parent.id) ? parent.id : String(parent.id);

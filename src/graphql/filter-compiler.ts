@@ -441,13 +441,7 @@ export function compileOrderBy(
       if (!match) return null;
       const [, field, dir] = match;
 
-      const dbField = META_COLUMN_MAP[field] ?? opts?.fieldNameMap?.[field] ?? field;
-
-      const col =
-        opts?.fieldIsLocalized?.(field) && opts.locale
-          ? `json_extract("${dbField}", '$.${safeLocale(opts.locale)}')`
-          : `"${dbField}"`;
-
+      const col = resolveCol(field, resolveDbKey(field, opts), opts);
       return `${col} ${dir}`;
     })
     .filter(Boolean);

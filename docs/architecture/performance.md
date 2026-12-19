@@ -12,7 +12,8 @@ both paths on the same blog fixture, run the [query benchmark](../../benchmarks/
    once per schema version. D1 runs these three reads in one batch. The planner, preview
    executor and GraphQL schema each build their own view of those definitions on first use.
 3. The [published planner](../../src/graphql/published-fast-path.ts) groups supported roots
-   into one statement. For a mixed page it sends only the remaining roots, with the
+   into one statement. When the combined roots would exceed D1's limit of 100 parameters,
+   it splits them into statements in one batch. For a mixed page it sends the remaining roots, with the
    fragments and variables they use, to the [custom executor](../../src/graphql/custom-query-executor.ts)
    or GraphQL resolvers. Queries with directives or variable defaults use GraphQL execution.
 4. Variables, permissions, records and asset lookups belong to the request. Only the parsed
@@ -185,6 +186,10 @@ requested page of IDs for each parent before loading the records. Reverse counts
 also batch across parents. Both read the published link from the snapshot unless
 the request has draft access and asks for drafts.
 
+If the source model has exactly one non-localized date or date-time field,
+reverse pages through a single link default to newest first, with ties in
+insertion order. Set `orderBy` to choose another order.
+
 ### StructuredText fields
 
 StructuredText is the most important performance-sensitive part of the system.
@@ -251,21 +256,23 @@ Without this, preview StructuredText resolution degenerates into repeated scans 
 
 The [schema engine](../../src/schema-engine/sql-ddl.ts) indexes editable slugs, links,
 dates, date-times and integers. It also creates composite indexes for link and
-date pairs. Published slug and single-link filters need separate indexes because
-the draft can change while the public record stays the same.
+date pairs. Published slug and single-link filters and date ordering need separate
+indexes because the draft can change while the public record stays the same.
 
 For example, a published category page can use the following partial index.
 
 ```sql
 CREATE INDEX "idx_content_post:published:category:published_date"
-ON "content_post" (json_extract("_published_snapshot", '$.category'), "published_date" DESC)
+ON "content_post" (json_extract("_published_snapshot", '$.category'),
+                   json_extract("_published_snapshot", '$.published_date'))
 WHERE "_status" IN ('published', 'updated')
   AND json_extract("_published_snapshot", '$.category') IS NOT NULL
 ```
 
 The [setup migration](../../README.md#database-setup) builds these indexes on
 existing models. Only non-localized fields qualify. The indexes cost storage
-and add work when records change.
+and add work when records change. Renaming a content field also moves the
+key in existing published snapshots so the index still finds the original value.
 
 ## What Is Fast
 

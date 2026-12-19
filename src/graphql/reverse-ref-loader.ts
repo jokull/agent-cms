@@ -144,7 +144,7 @@ async function querySingleParent(params: ReverseRefBatchParams & { parentId: str
 // before fetching full records. Sorting by the array offsets preserves ties.
 function buildLinkPagesQuery(params: ReverseRefBatchParams, parentIds: string[]) {
   const table = `"${params.sourceTableName}"`;
-  const order = params.orderBy ? ` ORDER BY ${params.orderBy}, _rowid_` : "";
+  const order = params.orderBy ? ` ORDER BY ${params.orderBy}` : "";
   return {
     query: `SELECT source.* FROM json_each(?) AS parents
       CROSS JOIN json_each((

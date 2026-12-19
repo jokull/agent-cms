@@ -3,7 +3,8 @@ import { SqlClient } from "effect/unstable/sql";
 import { parseFieldValidators, type FieldRow, type ModelRow, type ParsedFieldRow } from "../db/row-types.js";
 import { isD1Client } from "../db/run-batched-queries.js";
 import { createVersionedCache } from "../services/schema-version.js";
-import { recordSqlMetrics } from "./sql-metrics.js";
+import { recordBatchMetrics } from "./sql-metrics.js";
+import { createRunSql } from "./run-sql.js";
 
 type ReportRead = (durationMs: number, statementCount: number) => void;
 
@@ -20,10 +21,7 @@ export const loadSchemaMetadata = Effect.fn("graphql.loadSchemaMetadata")(functi
     ? yield* sql.batch([modelsQuery, fieldsQuery, localesQuery])
     : yield* Effect.all([modelsQuery, fieldsQuery, localesQuery]);
   const durationMs = performance.now() - startedAt;
-  recordSqlMetrics(durationMs, {
-    statementCount: 3, hopCount: batched ? 1 : 3,
-    batchHopCount: batched ? 1 : 0, batchedStatementCount: batched ? 3 : 0, phase: "metadata",
-  });
+  recordBatchMetrics(durationMs, 3, batched, "metadata");
   report?.(durationMs, 3);
 
   const fieldsByModelId = new Map<string, ParsedFieldRow[]>();
@@ -48,8 +46,9 @@ export type SchemaMetadata = Effect.Success<ReturnType<typeof loadSchemaMetadata
  * object after invalidation gives every view a new identity at once.
  */
 export function createSchemaMetadataCache(sqlLayer: Layer.Layer<SqlClient.SqlClient>) {
+  const runSql = createRunSql(sqlLayer);
   const cache = createVersionedCache(sqlLayer, (report?: ReportRead) =>
-    Effect.runPromise(loadSchemaMetadata(report).pipe(Effect.provide(sqlLayer), Effect.orDie))
+    runSql(loadSchemaMetadata(report), { recordMetrics: false })
   );
 
   function derive<T>(build: (metadata: SchemaMetadata) => T | Promise<T>) {

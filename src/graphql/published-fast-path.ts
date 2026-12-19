@@ -21,13 +21,13 @@ import { extractBlockIds, extractInlineBlockIds, extractLinkIds } from "../dast/
 import { compileFilterToSql, compileOrderBy, type FilterCompilerOpts } from "./filter-compiler.js";
 import { decodeJsonIfString } from "../json.js";
 import { batchResolveLinkedRecords } from "./structured-text-resolver.js";
-import { pluralize, toCamelCase, toContentTypeName, toTypeName } from "./gql-utils.js";
+import { getRegistryDef, pluralize, publishedFieldExpressions, toCamelCase, toContentTypeName, toTypeName } from "./gql-utils.js";
 import { mergeAssetWithMediaReference, parseMediaFieldReference, parseMediaGalleryReferences, resolveAssetUrl, type MediaFieldReference } from "../media-field.js";
 import type { AssetObject, QueryVariableValue } from "./gql-types.js";
-import { getRegistryDef } from "./gql-utils.js";
 import { buildResponsiveImage } from "./responsive-image.js";
-import { buildFallbackDocument, createDocumentCache, mergeObjectFields, requiresGraphQLExecution } from "./query-document.js";
-import { recordSqlMetrics } from "./sql-metrics.js";
+import { buildFallbackDocument, createDocumentCache, groupBlockSelections, mergeObjectFields, requiresGraphQLExecution } from "./query-document.js";
+import { createRunSql, type RunSqlFn } from "./run-sql.js";
+import { runBatchedQueries, type BatchedQuery } from "../db/run-batched-queries.js";
 import { createSchemaMetadataCache, type SchemaMetadata } from "./schema-metadata.js";
 
 interface GraphqlFastPathRequest {
@@ -233,7 +233,7 @@ interface LocaleOptions {
 }
 
 interface FastPathExecutionContext {
-  readonly sqlLayer: Layer.Layer<SqlClient.SqlClient>;
+  readonly runSql: RunSqlFn;
   readonly metadata: PublishedFastPathMetadata;
   readonly variables: DynamicRow;
   readonly imageArgs: Map<AssetSelectionPlan, DynamicRow>;
@@ -312,8 +312,6 @@ function createFastPathSqlMetrics(): FastPathSqlMetrics {
 function recordFastPathSqlMetrics(
   metrics: FastPathSqlMetrics, category: FastPathSqlCategory, durationMs: number, statementCount = 1,
 ) {
-  // The shared metadata loader reports its own batch to the request metrics.
-  if (category !== "metadata") recordSqlMetrics(durationMs, { phase: category });
   metrics.statementCount += statementCount;
   metrics.totalDurationMs = Number((metrics.totalDurationMs + durationMs).toFixed(3));
   const bucket = metrics.byCategory[category] ?? { statementCount: 0, totalDurationMs: 0 };
@@ -700,41 +698,10 @@ function buildStructuredTextBlocksPlan(
 ): StructuredTextBlocksPlan | null {
   if (!fieldNode.selectionSet) return { kind: "generic" };
 
-  let includeTypename = false;
-  const rawSelectionsByType = new Map<string, SelectionNode[]>();
-
-  function collectUnionSelections(selectionSet: SelectionSetNode): boolean {
-    for (const selection of selectionSet.selections) {
-      switch (selection.kind) {
-        case Kind.FIELD:
-          if (selection.name.value !== "__typename" || selection.selectionSet || selection.alias) return false;
-          includeTypename = true;
-          break;
-        case Kind.INLINE_FRAGMENT: {
-          if (!selection.typeCondition) return false;
-          const typeName = selection.typeCondition.name.value;
-          const existing = rawSelectionsByType.get(typeName) ?? [];
-          existing.push(...selection.selectionSet.selections);
-          rawSelectionsByType.set(typeName, existing);
-          break;
-        }
-        case Kind.FRAGMENT_SPREAD: {
-          const fragment = fragments.get(selection.name.value);
-          if (!fragment) return false;
-          const existing = rawSelectionsByType.get(fragment.typeCondition.name.value) ?? [];
-          existing.push(...fragment.selectionSet.selections);
-          rawSelectionsByType.set(fragment.typeCondition.name.value, existing);
-          break;
-        }
-      }
-    }
-    return true;
-  }
-
-  if (!collectUnionSelections(fieldNode.selectionSet)) return null;
-
+  const grouped = groupBlockSelections(fieldNode.selectionSet, fragments);
+  if (!grouped) return null;
   const selectionsByBlockApiKey = new Map<string, readonly SelectionPlan[]>();
-  for (const [typeName, selections] of rawSelectionsByType) {
+  for (const [typeName, selections] of grouped.byType) {
     const blockMeta = metadata.blockModelsByGqlTypeName.get(typeName);
     if (!blockMeta) return null;
     const nested = buildSelectionPlanFromSelections(blockMeta, selections, metadata, fragments);
@@ -744,7 +711,7 @@ function buildStructuredTextBlocksPlan(
 
   return {
     kind: "typed",
-    includeTypename,
+    includeTypename: grouped.includeTypename,
     selectionsByBlockApiKey,
   };
 }
@@ -755,7 +722,8 @@ function buildStructuredTextPlan(
   metadata: PublishedFastPathMetadata,
   fragments: Map<string, FragmentDefinitionNode>,
 ): SelectionPlan | null {
-  const selections = collectObjectSelections(fieldNode.selectionSet, fragments, "StructuredText");
+  const children = collectObjectSelections(fieldNode.selectionSet, fragments, "StructuredText");
+  const selections = children && mergeObjectFields(children);
   if (!selections) return null;
 
   let valueKey: string | null = null;
@@ -764,7 +732,6 @@ function buildStructuredTextPlan(
   let linksSelected = false;
 
   for (const selection of selections) {
-    if (selection.kind !== Kind.FIELD) return null;
     const fieldName = selection.name.value;
     if (fieldName === "value") {
       if (selection.selectionSet || valueKey) return null;
@@ -999,7 +966,7 @@ function buildPublishedMetadata(loaded: SchemaMetadata): PublishedFastPathMetada
     const fields = loaded.fieldsByModelId.get(model.id) ?? [];
     const fieldsByGqlName = new Map<string, ParsedFieldRow>();
     const fieldNameMap: Record<string, string> = {};
-    const fieldSqlExprMap: Record<string, string> = {};
+    const fieldSqlExprMap = publishedFieldExpressions(fields, "row_data");
     fieldSqlExprMap.id = "row_data.id";
     const localizedCamelKeys = new Set<string>();
     const jsonArrayFields = new Set<string>();
@@ -1009,7 +976,6 @@ function buildPublishedMetadata(loaded: SchemaMetadata): PublishedFastPathMetada
       const gqlName = toCamelCase(field.api_key);
       fieldsByGqlName.set(gqlName, field);
       fieldNameMap[gqlName] = field.api_key;
-      fieldSqlExprMap[gqlName] = publishedFieldSql(field.api_key, "row_data");
       if (field.localized) localizedCamelKeys.add(gqlName);
       if (field.field_type === "links" || field.field_type === "media_gallery") jsonArrayFields.add(gqlName);
       if (field.field_type === "media") jsonObjectIdFields.add(gqlName);
@@ -1172,25 +1138,6 @@ function findFallbackReasonInSelectionSet(selectionSet: SelectionSetNode | undef
   return undefined;
 }
 
-async function runSql<A extends object>(
-  sqlLayer: Layer.Layer<SqlClient.SqlClient>,
-  sqlText: string,
-  params: readonly unknown[],
-  options?: { readonly metrics?: FastPathSqlMetrics; readonly category?: FastPathSqlCategory },
-): Promise<readonly A[]> {
-  const startedAt = performance.now();
-  return Effect.runPromise(
-    Effect.gen(function* () {
-      const sql = yield* SqlClient.SqlClient;
-      const rows = yield* sql.unsafe<A>(sqlText, params);
-      if (options?.metrics && options.category) {
-        recordFastPathSqlMetrics(options.metrics, options.category, Number((performance.now() - startedAt).toFixed(3)));
-      }
-      return rows;
-    }).pipe(Effect.provide(sqlLayer), Effect.orDie),
-  );
-}
-
 function buildFilterSql(
   filter: FilterPlan | null,
   variables: DynamicRow,
@@ -1247,7 +1194,7 @@ function queueLinks(
 function runDependencySql(ctx: FastPathExecutionContext, category: "asset" | "linked_record") {
   return async <A>(effect: Effect.Effect<A, unknown, SqlClient.SqlClient>) => {
     const startedAt = performance.now();
-    const rows = await Effect.runPromise(effect.pipe(Effect.provide(ctx.sqlLayer), Effect.orDie));
+    const rows = await ctx.runSql(effect, { phase: category });
     recordFastPathSqlMetrics(ctx.metrics, category, performance.now() - startedAt);
     return rows;
   };
@@ -1561,7 +1508,7 @@ function buildRootResultSql(
       innerSql += ` ORDER BY ${compiledOrderBy}`;
       // A descending scan of the original date index visits equal dates in
       // reverse insertion order. Preserve that order with a link/date index.
-      if (root.filter && orderBy?.length === 1) {
+      if (orderBy?.length === 1) {
         const type = root.meta.fieldsByGqlName.get(orderBy[0].replace(/_(ASC|DESC)$/, ""))?.field_type;
         if (type === "date" || type === "date_time") {
           innerSql += orderBy[0].endsWith("_DESC") ? ", row_data._rowid_ DESC" : ", row_data._rowid_ ASC";
@@ -1581,6 +1528,7 @@ function buildRootResultSql(
     };
   }
 
+  if (!root.id && !root.filter && !root.meta.model.singleton) return { sql: "NULL", params: [] };
   const id = root.id && resolveValueArg(root.id, variables);
   const filter = root.id
     ? { sql: " AND row_data.id = ?", params: [isString(id) || isNumber(id) ? String(id) : null] }
@@ -1607,7 +1555,7 @@ function projectRows(
 }
 
 async function executePlan(
-  sqlLayer: Layer.Layer<SqlClient.SqlClient>,
+  runSql: RunSqlFn,
   metadata: PublishedFastPathMetadata,
   plan: CompiledFastPathPlan,
   variables: DynamicRow,
@@ -1615,7 +1563,7 @@ async function executePlan(
   options?: PublishedFastPathOptions,
 ): Promise<FastPathExecutionResult> {
   const ctx: FastPathExecutionContext = {
-    sqlLayer,
+    runSql,
     metadata,
     variables,
     imageArgs: new Map(),
@@ -1628,20 +1576,31 @@ async function executePlan(
     metrics,
   };
   const data: DynamicRow = {};
-  const params: unknown[] = [];
-  // One column per root keeps a single round trip without making SQLite
-  // parse, escape, and re-encode every list inside another JSON object.
-  const columns = plan.roots.map((root, index) => {
+  const queries: BatchedQuery[] = [];
+  let params: unknown[] = [];
+  let columns: string[] = [];
+  // One result column per root avoids encoding each list twice. A page can
+  // exceed D1's 100 bindings across roots. Keep those statements in one batch.
+  for (const [index, root] of plan.roots.entries()) {
     const result = buildRootResultSql(root, variables);
+    if (columns.length && params.length + result.params.length > 100) {
+      queries.push({ sql: `SELECT ${columns.join(", ")}`, params });
+      params = [];
+      columns = [];
+    }
     params.push(...result.params);
-    return `${result.sql} AS r${index}`;
-  });
-  const [payload] = await runSql<Record<string, string | null>>(
-    sqlLayer,
-    `SELECT ${columns.join(", ")}`,
-    params,
-    { metrics, category: plan.roots.every((root) => root.kind === "meta") ? "meta" : "root" },
+    columns.push(`${result.sql} AS r${index}`);
+  }
+  queries.push({ sql: `SELECT ${columns.join(", ")}`, params });
+  const phase = plan.roots.every((root) => root.kind === "meta") ? "meta" : "root";
+  const startedAt = performance.now();
+  const groups = await runSql(
+    runBatchedQueries<Record<string, string | null>>(queries, { phase }),
+    { recordMetrics: false },
   );
+  recordFastPathSqlMetrics(metrics, phase, performance.now() - startedAt, queries.length);
+  const payload = groups[0][0];
+  for (let i = 1; i < groups.length; i++) Object.assign(payload, groups[i][0]);
 
   for (const [index, root] of plan.roots.entries()) {
     const value = parseJsonValue(payload[`r${index}`]);
@@ -1666,6 +1625,7 @@ export function createPublishedFastPath(
   getDocument = createDocumentCache(),
   metadataCache = createSchemaMetadataCache(sqlLayer),
 ) {
+  const runSql = createRunSql(sqlLayer);
   // Tie plans to the exact metadata generation they were compiled against. An
   // invalidation (including cross-isolate) drops positive and negative plans.
   const getPlanner = metadataCache.derive((source) => ({
@@ -1689,7 +1649,7 @@ export function createPublishedFastPath(
     const metrics = createFastPathSqlMetrics();
     const { metadata, plan } = await prepare(document, operation, metrics);
     const result = plan.roots.length > 0
-      ? await executePlan(sqlLayer, metadata, plan, variables, metrics, options)
+      ? await executePlan(runSql, metadata, plan, variables, metrics, options)
       : null;
     return { result, fallback: plan.fallback, rootReasons: plan.rootReasons };
   }
@@ -1717,7 +1677,7 @@ export function createPublishedFastPath(
       const metrics = createFastPathSqlMetrics();
       const { metadata, plan } = await prepare(document, operation, metrics);
       if (plan.fallback) return null;
-      return executePlan(sqlLayer, metadata, plan, request.variables ?? {}, metrics, options);
+      return executePlan(runSql, metadata, plan, request.variables ?? {}, metrics, options);
     },
     invalidate() {
       metadataCache.invalidate();

@@ -618,6 +618,17 @@ export const updateField = Effect.fn("updateField")(function* (fieldId: string, 
     if (modelInfo.length > 0) {
       const tableName = modelInfo[0].is_block ? `block_${modelInfo[0].api_key}` : contentTableName(modelInfo[0].api_key);
       yield* sql.unsafe(`ALTER TABLE "${tableName}" RENAME COLUMN "${field.api_key}" TO "${newApiKey}"`);
+      if (!modelInfo[0].is_block) {
+        // Move the published value itself, preserving its JSON type. The
+        // renamed column may already contain an unpublished edit.
+        const oldPath = `$.${field.api_key}`;
+        yield* sql.unsafe(
+          `UPDATE "${tableName}" SET "_published_snapshot" =
+             json_set(json_remove("_published_snapshot", ?), ?, "_published_snapshot" -> ?)
+           WHERE json_type("_published_snapshot", ?) IS NOT NULL`,
+          [oldPath, `$.${newApiKey}`, oldPath, oldPath],
+        );
+      }
     }
 
     // Update _root_field_api_key in block tables if this was a ST/rich_text field

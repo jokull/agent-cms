@@ -81,7 +81,10 @@ describe("@effect/sql DDL operations", () => {
       const sql = yield* SqlClient.SqlClient;
       for (const condition of [
         `json_extract(row_data."_published_snapshot", '$.slug') = ?`,
-        `json_extract(row_data."_published_snapshot", '$.category') = ? ORDER BY "published_date" DESC`,
+        ...["ASC", "DESC"].map((dir) =>
+          `json_extract(row_data."_published_snapshot", '$.category') = ?
+           ORDER BY json_extract(row_data."_published_snapshot", '$.published_date') ${dir}, row_data._rowid_ ${dir}`
+        ),
       ]) {
         const plan = yield* sql.unsafe<{ detail: string }>(
           `EXPLAIN QUERY PLAN SELECT id FROM "content_post" row_data
@@ -253,7 +256,7 @@ describe("@effect/sql DDL operations", () => {
     );
   });
 
-  it("a renamed field leaves exactly one index behind, not a stale duplicate (#62)", async () => {
+  it("a renamed field keeps one editable and one published date index (#62)", async () => {
     await run(
       Effect.gen(function* () {
         yield* migrateContentTable("post", false, [
@@ -271,21 +274,20 @@ describe("@effect/sql DDL operations", () => {
         indexes = yield* sql.unsafe<{ name: string }>('PRAGMA index_list("content_post")');
         expect(indexes.some((i) => i.name === "idx_content_post_published_date")).toBe(true);
 
-        // The next reconciliation pass (schema sync / import) must drop the stale
-        // old-named index and create exactly one index under the new name — not both.
+        // The next reconciliation pass must replace both old index names.
         yield* migrateContentTable("post", false, [
           { apiKey: "release_date", fieldType: "date" },
         ]);
 
         indexes = yield* sql.unsafe<{ name: string }>('PRAGMA index_list("content_post")');
-        const onReleaseDate = indexes.filter((i) => i.name.startsWith("idx_content_post_"));
-        expect(onReleaseDate).toHaveLength(1);
-        expect(onReleaseDate[0].name).toBe("idx_content_post_release_date");
+        expect(indexes.map((i) => i.name).filter((name) => name.startsWith("idx_content_")).sort()).toEqual([
+          "idx_content_post:published:release_date", "idx_content_post_release_date",
+        ]);
       })
     );
   });
 
-  it("a renamed model leaves exactly one index behind under the table's new name (#62)", async () => {
+  it("a renamed model keeps one editable and one published date index under its new name (#62)", async () => {
     await run(
       Effect.gen(function* () {
         yield* migrateContentTable("draft_model", false, [
@@ -306,9 +308,9 @@ describe("@effect/sql DDL operations", () => {
         ]);
 
         indexes = yield* sql.unsafe<{ name: string }>('PRAGMA index_list("content_final_model")');
-        const ourIndexes = indexes.filter((i) => i.name.startsWith("idx_content_"));
-        expect(ourIndexes).toHaveLength(1);
-        expect(ourIndexes[0].name).toBe("idx_content_final_model_published_date");
+        expect(indexes.map((i) => i.name).filter((name) => name.startsWith("idx_content_")).sort()).toEqual([
+          "idx_content_final_model:published:published_date", "idx_content_final_model_published_date",
+        ]);
       })
     );
   });

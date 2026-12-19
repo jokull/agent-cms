@@ -1,7 +1,7 @@
 import { SqlClient, type SqlError } from "effect/unstable/sql";
 import { Effect } from "effect";
 import { D1Client } from "@effect/sql-d1";
-import { recordSqlMetrics } from "../graphql/sql-metrics.js";
+import { recordBatchMetrics } from "../graphql/sql-metrics.js";
 
 export interface BatchedQuery {
   readonly sql: string;
@@ -28,16 +28,10 @@ export function runBatchedQueries<T extends object>(
     const sql = yield* SqlClient.SqlClient;
     const statements = queries.map((query) => sql.unsafe<T>(query.sql, query.params));
     const batched = statements.length > 1 && isD1Client(sql);
-    const results = batched
-      ? yield* sql.batch(statements)
+    const results = statements.length === 1 ? [yield* statements[0]]
+      : batched ? yield* sql.batch(statements)
       : yield* Effect.all(statements, { concurrency: 1 });
-    recordSqlMetrics(performance.now() - startedAt, {
-      statementCount: queries.length,
-      hopCount: batched ? 1 : queries.length,
-      batchHopCount: batched ? 1 : 0,
-      batchedStatementCount: batched ? queries.length : 0,
-      phase: options?.phase,
-    });
+    recordBatchMetrics(performance.now() - startedAt, queries.length, batched, options?.phase);
     return results;
   });
 }

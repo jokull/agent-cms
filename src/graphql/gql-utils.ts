@@ -6,6 +6,8 @@ import { FIELD_TYPE_REGISTRY, type FieldTypeDefinition } from "../field-types.js
 
 import { isFieldType } from "../types.js";
 import { getLinkTargets, getLinksTargets } from "../db/validators.js";
+import type { ParsedFieldRow } from "../db/row-types.js";
+import { publishedFieldSql } from "../dynamic/tables.js";
 
 import { decodeJsonIfString } from "../json.js";
 
@@ -34,6 +36,13 @@ export function pluralize(word: string): string {
 /** Convert snake_case api_key to camelCase GraphQL field name (like DatoCMS) */
 export function toCamelCase(snakeCase: string): string {
   return snakeCase.replace(/_([a-z])/g, (_, c: string) => c.toUpperCase());
+}
+
+/** Filtering, ordering and projection must all see the same record version. */
+export function publishedFieldExpressions(fields: readonly ParsedFieldRow[], alias?: string) {
+  return Object.fromEntries(fields.map((field) => [
+    toCamelCase(field.api_key), publishedFieldSql(field.api_key, alias),
+  ]));
 }
 
 /** Map a field type to its SDL type string */

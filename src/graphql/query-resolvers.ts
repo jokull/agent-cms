@@ -11,7 +11,7 @@ import { computeIsValid, findUniqueConstraintViolations, getBlockWhitelist } fro
 import type { GraphQLResolveInfo } from "graphql";
 import type { SchemaBuilderContext, ModelQueryMeta, GqlContext } from "./gql-types.js";
 import type { DynamicRow } from "../dynamic/row-types.js";
-import { toCamelCase, pluralize, getRegistryDef } from "./gql-utils.js";
+import { toCamelCase, pluralize, getRegistryDef, publishedFieldExpressions } from "./gql-utils.js";
 import { decodeSnapshot, deserializeRecord } from "../dynamic/decode.js";
 import { buildLinkPrefetchSpecs, collectSelectedFieldNames } from "./sqlite-json-prefetch.js";
 import { materializeStructuredTextValues } from "../services/structured-text-service.js";
@@ -131,6 +131,7 @@ export function buildQueryResolvers(ctx: SchemaBuilderContext, modelMetas: Model
 
     // Build locale-awareness and camelCase->snake_case mapping for filter/order compilation
     const fieldNameMap = Object.fromEntries(camelToSnake);
+    const publishedFields = publishedFieldExpressions(fields);
     const fieldIsLocalized = (fieldName: string) => localizedCamelKeys.has(fieldName);
     const jsonObjectIdFields = new Set(
       fields.filter((f) => f.field_type === "media").map((f) => toCamelCase(f.api_key))
@@ -146,6 +147,7 @@ export function buildQueryResolvers(ctx: SchemaBuilderContext, modelMetas: Model
       const filterOpts: FilterCompilerOpts = {
         fieldIsLocalized,
         fieldNameMap,
+        fieldSqlExprMap: includeDrafts ? undefined : publishedFields,
         localizedDbColumns,
         jsonArrayFields,
         jsonObjectIdFields,
@@ -338,6 +340,7 @@ export function buildQueryResolvers(ctx: SchemaBuilderContext, modelMetas: Model
           const compiled = compileFilterToSql(filter, {
             fieldIsLocalized,
             fieldNameMap,
+            fieldSqlExprMap: includeDrafts ? undefined : publishedFields,
             localizedDbColumns,
             jsonArrayFields,
             jsonObjectIdFields,

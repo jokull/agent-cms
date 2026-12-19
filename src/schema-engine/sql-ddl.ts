@@ -139,14 +139,21 @@ function publishedLookupIndexes(modelApiKey: string, fields: readonly FieldDef[]
   const table = contentTableName(modelApiKey);
   const indexes = new Map<string, string>();
   const dates = fields.filter((field) => !field.localized && (field.fieldType === "date" || field.fieldType === "date_time"));
+  for (const date of dates) {
+    // Unfiltered date pages must include nulls. A full expression index also
+    // leaves unordered published scans in the table's original order.
+    const name = `idx_${table}:published:${date.apiKey}`;
+    indexes.set(name, `CREATE INDEX IF NOT EXISTS "${name}" ON "${table}" (${publishedFieldSql(date.apiKey)})`);
+  }
   for (const field of fields) {
     if (field.localized || (field.fieldType !== "slug" && field.fieldType !== "link")) continue;
     const value = publishedFieldSql(field.apiKey);
     const ordering = field.fieldType === "link" && dates.length > 0 ? dates : [null];
     for (const date of ordering) {
       const name = `idx_${table}:published:${field.apiKey}${date ? `:${date.apiKey}` : ""}`;
-      // Match the editable link/date index's traversal order for reverse lookups.
-      const columns = date ? `${value}, "${date.apiKey}" DESC` : value;
+      // An ascending date key and SQLite's implicit rowid can be traversed
+      // together in either direction without sorting date ties separately.
+      const columns = date ? `${value}, ${publishedFieldSql(date.apiKey)}` : value;
       indexes.set(name, `CREATE INDEX IF NOT EXISTS "${name}" ON "${table}" (${columns})
         WHERE "_status" IN ('published', 'updated') AND ${value} IS NOT NULL`);
     }

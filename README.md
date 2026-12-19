@@ -46,7 +46,7 @@ brand-new deployment.
   and setup applies only the pending ones.
 
 The Worker includes the migrations. Setup also builds indexes for published slug and link
-filters on existing models. The index definitions depend on your field names.
+filters and date ordering on existing models. The index definitions depend on your field names.
 
 If you manage D1 with the static files in `migrations/`, apply them through
 `0004_track_static_migrations.sql` **before** calling `POST /api/setup`. That file records

@@ -211,6 +211,7 @@ export function createGraphQLHandler(
     variables?: DynamicRow,
     context?: { includeDrafts?: boolean; excludeInvalid?: boolean },
     operationName?: string | null,
+    forceGraphQL = false,
   ): Promise<QueryResult> {
     const schema = await getSchema();
     let valid = validated.get(schema);
@@ -228,7 +229,7 @@ export function createGraphQLHandler(
       valid.set(document, needsGraphQL);
     }
 
-    const customResult = needsGraphQL ? null : await customQueryExecutor.tryExecute({
+    const customResult = forceGraphQL || needsGraphQL ? null : await customQueryExecutor.tryExecute({
       document,
       schema,
       variables,
@@ -264,8 +265,13 @@ export function createGraphQLHandler(
     operationName?: string | null,
   ): Promise<QueryResult> {
     const operation = getOperationAST(document, operationName);
-    if (operation?.operation !== "query") {
-      const result = await executeDocument(document, variables, context, operationName);
+    // Variable values are request-specific. Let graphql-js produce its normal
+    // coercion error before splitting a document into independently run roots.
+    const missingRequired = operation?.variableDefinitions?.some((def) =>
+      def.type.kind === Kind.NON_NULL_TYPE && !def.defaultValue && variables?.[def.variable.name.value] == null
+    );
+    if (operation?.operation !== "query" || missingRequired) {
+      const result = await executeDocument(document, variables, context, operationName, true);
       return { ...result, _trace: { path: "yoga" } };
     }
 

@@ -6,8 +6,10 @@ import {
   visit,
   type DocumentNode,
   type FieldNode,
+  type FragmentDefinitionNode,
   type OperationDefinitionNode,
   type SelectionNode,
+  type SelectionSetNode,
 } from "graphql";
 
 const MAX_DOCUMENTS = 128;
@@ -61,6 +63,29 @@ export function mergeObjectFields(selections: readonly SelectionNode[]): readonl
     });
   }
   return [...fields.values()];
+}
+
+/** Fragments on the same block type contribute to a single projection. */
+export function groupBlockSelections(
+  selectionSet: SelectionSetNode,
+  fragments: ReadonlyMap<string, FragmentDefinitionNode>,
+) {
+  let includeTypename = false;
+  const byType = new Map<string, SelectionNode[]>();
+  for (const selection of selectionSet.selections) {
+    if (selection.kind === Kind.FIELD) {
+      if (selection.name.value !== "__typename" || selection.selectionSet || selection.alias) return null;
+      includeTypename = true;
+      continue;
+    }
+    const fragment = selection.kind === Kind.INLINE_FRAGMENT ? selection : fragments.get(selection.name.value);
+    if (!fragment?.typeCondition) return null;
+    const type = fragment.typeCondition.name.value;
+    const fields = byType.get(type) ?? [];
+    fields.push(...fragment.selectionSet.selections);
+    byType.set(type, fields);
+  }
+  return { includeTypename, byType };
 }
 
 /** Both SQL executors assume a fixed selection set and explicit arguments. */

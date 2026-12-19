@@ -147,10 +147,41 @@ describe("GraphQL query execution", () => {
     const modelId = await model("post", {});
     const fieldPath = `/api/models/${modelId}/fields`;
     const { id } = await post(fieldPath, { apiKey: "slug", label: "Slug", fieldType: "slug" });
+    const recordId = await publish("post", { slug: "first" });
     const renamed = await jsonRequest(handler, "PATCH", `${fieldPath}/${id}`, { apiKey: "permalink" });
     expect(renamed.ok).toBe(true);
-    const recordId = await publish("post", { permalink: "first" });
     await expectIndexedPost("permalink", "first", recordId);
+  });
+
+  it("preserves published reverse links through a field rename with a pending edit", async () => {
+    const { model, publish, post, handler, execute } = fixture();
+    await model("category", { name: "string" });
+    const arts = await publish("category", { name: "Arts" });
+    const books = await publish("category", { name: "Books" });
+    const modelId = await model("post", { title: "string" });
+    const path = `/api/models/${modelId}/fields`;
+    const field = await post(path, {
+      apiKey: "category", label: "Category", fieldType: "link", validators: { item_item_type: ["category"] },
+    });
+    const id = await publish("post", { title: "First", category: arts });
+    const edit = await jsonRequest(handler, "PATCH", `/api/records/${id}`, {
+      modelApiKey: "post", data: { category: books },
+    });
+    expect(edit.ok).toBe(true);
+    const renamed = await jsonRequest(handler, "PATCH", `${path}/${field.id}`, { apiKey: "section" });
+    expect(renamed.ok).toBe(true);
+    const query = `{ allCategories(orderBy: [name_ASC]) {
+      posts: _allReferencingPosts { title }
+      total: _allReferencingPostsMeta { count }
+    } allPosts { section { name } } }`;
+    const full = { posts: [{ title: "First" }], total: { count: 1 } };
+    const empty = { posts: [], total: { count: 0 } };
+    const published = { allCategories: [full, empty], allPosts: [{ section: { name: "Arts" } }] };
+    expect((await execute(query)).data).toEqual(published);
+    expect((await post("/graphql", { query })).data).toEqual(published);
+    expect((await execute(query, {}, { includeDrafts: true })).data).toEqual({
+      allCategories: [empty, full], allPosts: [{ section: { name: "Books" } }],
+    });
   });
 
   it("keeps date ties in the same order when filtering by an indexed link", async () => {
@@ -170,6 +201,58 @@ describe("GraphQL query execution", () => {
     }`, { id: category });
     const page = [{ title: "Third" }, { title: "Second" }];
     expect(result.data).toEqual({ allPosts: page, filtered: page });
+  });
+
+  it("orders published pages and reverse links by published dates until the edit goes live", async () => {
+    const { model, publish, execute, handler, post } = fixture();
+    await model("category", { name: "string" });
+    const category = await publish("category", { name: "All" });
+    await publish("category", { name: "Empty" });
+    await model("post", {
+      title: "string", posted: "date",
+      category: { fieldType: "link", validators: { item_item_type: ["category"] } },
+    });
+    const id = await publish("post", { category, title: "First", posted: "2025-01-01" });
+    await publish("post", { category, title: "Second", posted: "2025-02-01" });
+    const edit = await jsonRequest(handler, "PATCH", `/api/records/${id}`, {
+      modelApiKey: "post", data: { posted: "2025-03-01" },
+    });
+    expect(edit.ok).toBe(true);
+    const query = `query Latest($id: ItemId!) {
+      allPosts(first: 1, orderBy: [posted_DESC]) { title }
+      filtered: allPosts(first: 1, orderBy: [posted_DESC], filter: { category: { eq: $id } }) { title }
+      allCategories(orderBy: [name_ASC]) {
+        recent: _allReferencingPosts(first: 1, orderBy: [posted_DESC]) { title }
+      }
+    }`;
+    const page = (title: string) => ({
+      allPosts: [{ title }], filtered: [{ title }],
+      allCategories: [{ recent: [{ title }] }, { recent: [] }],
+    });
+    const variables = { id: category };
+    expect((await execute(query, variables)).data).toEqual(page("Second"));
+    expect((await post("/graphql", { query, variables })).data).toEqual(page("Second"));
+    // A variable for the whole filter takes the custom executor. Directives
+    // also exercise the schema's resolvers, including the count.
+    const filter = { posted: { eq: "2025-01-01" } };
+    const selector = "allPosts(filter: $filter, orderBy: [posted_DESC]) { title }";
+    const filtered = await execute(`query Page($filter: PostFilter!) { ${selector} }`, { filter });
+    expect(filtered.data).toEqual({ allPosts: [{ title: "First" }] });
+    const resolved = await post("/graphql", {
+      query: `query Page($filter: PostFilter!) {
+        ${selector}
+        latest: allPosts(first: 1, orderBy: [posted_DESC]) @include(if: true) { title }
+        _allPostsMeta(filter: $filter) { count }
+      }`,
+      variables: { filter },
+    });
+    expect(resolved.errors).toBeUndefined();
+    expect(resolved.data).toEqual({
+      allPosts: [{ title: "First" }], latest: [{ title: "Second" }], _allPostsMeta: { count: 1 },
+    });
+    expect((await execute(query, variables, { includeDrafts: true })).data).toEqual(page("First"));
+    await post(`/api/records/${id}/publish?modelApiKey=post`);
+    expect((await execute(query, variables)).data).toEqual(page("First"));
   });
 
   it("returns the DAST document without loading unselected block payloads", async () => {
@@ -274,6 +357,58 @@ describe("GraphQL query execution", () => {
     expect(payload).not.toContain("unselected");
   });
 
+  it("merges repeated block selections by type before projecting published and draft fields", async () => {
+    const { model, publish, execute, post } = fixture();
+    await model("quote", { caption: "string", author: "string" }, true);
+    await model("post", {
+      content: { fieldType: "structured_text", validators: { structured_text_blocks: ["quote"] } },
+    });
+    const value = { schema: "dast", document: { type: "root", children: [{ type: "block", item: "q" }] } };
+    await publish("post", { content: { value, blocks: {
+      q: { _type: "quote", caption: "First", author: "Ada" },
+    } } });
+    const query = `{ allPosts {
+      content { blocks { __typename ... on QuoteRecord { caption } } }
+      content { blocks { ... on QuoteRecord { by: author } } }
+    } }`;
+    const data = { allPosts: [{ content: {
+      blocks: [{ __typename: "QuoteRecord", caption: "First", by: "Ada" }],
+    } }] };
+    expect((await execute(query)).data).toEqual(data);
+    expect((await post("/graphql", { query })).data).toEqual(data);
+    const run = () => execute(query, {}, { includeDrafts: true });
+    await run();
+    const { result, count } = await observeReads(run);
+    expect(result.data).toEqual(data);
+    expect(count).toBe(2);
+  });
+
+  it("shares a draft block's linked record across aliases without losing requested fields", async () => {
+    const { model, publish, execute, handler } = fixture();
+    await model("writer", { name: "string", role: "string", bio: "text" });
+    const writer = await publish("writer", { name: "Ada", role: "Author", bio: "unselected".repeat(4096) });
+    await model("quote", {
+      by: { fieldType: "link", validators: { item_item_type: ["writer"] } },
+    }, true);
+    await model("post", {
+      content: { fieldType: "structured_text", validators: { structured_text_blocks: ["quote"] } },
+    });
+    const value = { schema: "dast", document: { type: "root", children: [{ type: "block", item: "q" }] } };
+    await publish("post", { content: { value, blocks: { q: { _type: "quote", by: writer } } } });
+    const query = `{ allPosts { content { blocks {
+      ... on QuoteRecord { person: by { name } credit: by { role } }
+    } } } }`;
+    const data = { allPosts: [{ content: { blocks: [{ person: { name: "Ada" }, credit: { role: "Author" } }] } }] };
+    expect((await execute(query, {}, { includeDrafts: true })).data).toEqual(data);
+    const { result, count, payload } = await observeReads(() => handler(new Request("http://localhost/graphql", {
+      method: "POST", headers: { "Content-Type": "application/json", "X-Include-Drafts": "true" },
+      body: JSON.stringify({ query }),
+    })));
+    expect(await result.json()).toEqual({ data });
+    expect(count).toBe(3);
+    expect(payload).not.toContain("unselected");
+  });
+
   it("batches draft block tables within D1's compound query limit", async () => {
     const { model, publish, app } = await d1Fixture();
     const types = Array.from({ length: 6 }, (_, i) => `card${i}`);
@@ -294,6 +429,22 @@ describe("GraphQL query execution", () => {
     // A root lookup and two statements in one D1 batch.
     expect(response.headers.get("X-Sql-Statement-Count")).toBe("3");
     expect(response.headers.get("X-Sql-Hop-Count")).toBe("2");
+  });
+
+  it("keeps many paged roots inside D1's per-statement binding limit", async () => {
+    const { model, publish, app } = await d1Fixture();
+    await model("post", { title: "string" });
+    await publish("post", { title: "First" });
+    await publish("post", { title: "Second" });
+    const keys = Array.from({ length: 34 }, (_, i) => `page${i}`);
+    const query = `{ ${keys.map((key) =>
+      `${key}: allPosts(filter: { title: { neq: "" } }, orderBy: [title_ASC], first: 1, skip: 1) { title }`
+    ).join("\n")} }`;
+    const data = Object.fromEntries(keys.map((key) => [key, [{ title: "Second" }]]));
+    expect((await app.execute(query)).data).toEqual(data);
+    const response = await jsonRequest(app.fetch, "POST", "/graphql", { query });
+    expect(await response.json()).toEqual({ data });
+    expect(response.headers.get("X-Published-Fast-Path-Sql-Count")).toBe("2");
   });
 
   it("projects wide published records on D1, including nulls and nested objects", async () => {
@@ -368,6 +519,35 @@ describe("GraphQL query execution", () => {
     expect(payload).not.toContain("unselected");
   });
 
+  it("keeps singular queries without a selector null on non-singleton models", async () => {
+    const { model, publish, execute, post } = fixture();
+    await model("post", { title: "string" });
+    await publish("post", { title: "First" });
+    const query = "{ post { __typename id } allPosts { title } }";
+    const data = { post: null, allPosts: [{ title: "First" }] };
+    expect((await execute(query)).data).toEqual(data);
+    expect((await post("/graphql", { query })).data).toEqual(data);
+  });
+
+  it("validates required variables per request before running any roots", async () => {
+    const { model, publish, execute, post } = fixture();
+    await model("post", { title: "string" });
+    const id = await publish("post", { title: "First" });
+    const query = "query Detail($id: ItemId!) { post(id: $id) { title } }";
+    expect((await execute(query, { id })).data).toEqual({ post: { title: "First" } });
+    const missing = await execute(query);
+    expect(missing.errors?.[0].message).toContain('Variable "$id"');
+    const preview = await execute(query, { id: null }, { includeDrafts: true });
+    expect(preview.errors?.[0].message).toContain('Variable "$id"');
+    const mixed = await post("/graphql", {
+      query: "query Detail($id: ItemId!) { post(id: $id) { title } allPosts { _modelApiKey } }",
+      variables: { id: null },
+    });
+    expect(mixed.errors?.[0].message).toContain('Variable "$id"');
+    expect(mixed.data).toBeUndefined();
+    expect((await execute(query, { id })).data).toEqual({ post: { title: "First" } });
+  });
+
   it("projects type names and parameterized ID lookups together without reading whole snapshots", async () => {
     const { model, publish, execute, handler } = fixture();
     await model("writer", { name: "string" });
@@ -411,6 +591,21 @@ describe("GraphQL query execution", () => {
       { speakers: [] },
     ] });
     expect(count).toBe(2);
+    expect(payload).not.toContain("unselected");
+  });
+
+  it("projects just the requested published fields when a query supplies a filter object", async () => {
+    const { model, publish, execute, post } = fixture();
+    await model("post", { title: "string", body: "text", featured: "boolean" });
+    await publish("post", { title: "First", body: "unselected".repeat(4096), featured: true });
+    await publish("post", { title: "Second", featured: false });
+    const query = "query Page($filter: PostFilter!) { allPosts(filter: $filter) { title featured } }";
+    const variables = { filter: { title: { eq: "First" } } };
+    const data = { allPosts: [{ title: "First", featured: true }] };
+    expect((await post("/graphql", { query, variables })).data).toEqual(data);
+    const { result, count, payload } = await observeReads(() => execute(query, variables));
+    expect(result.data).toEqual(data);
+    expect(count).toBe(1);
     expect(payload).not.toContain("unselected");
   });
 
@@ -594,6 +789,25 @@ describe("GraphQL query execution", () => {
     });
     expect(count).toBe(2);
     expect(payload).not.toContain("BooksC");
+  });
+
+  it("keeps the newest reverse links first when the model has a date and no explicit ordering", async () => {
+    const { model, publish, execute, post } = fixture();
+    await model("category", { name: "string" });
+    const category = await publish("category", { name: "All" });
+    await publish("category", { name: "Empty" });
+    await model("post", {
+      posted: "date", title: "string",
+      category: { fieldType: "link", validators: { item_item_type: ["category"] } },
+    });
+    await publish("post", { category, posted: "2025-01-01", title: "Older" });
+    await publish("post", { category, posted: "2025-02-01", title: "First" });
+    await publish("post", { category, posted: "2025-02-01", title: "Second" });
+    const query = "{ allCategories(orderBy: [name_ASC]) { posts: _allReferencingPosts(first: 2) { title } } }";
+    const data = { allCategories: [{ posts: [{ title: "First" }, { title: "Second" }] }, { posts: [] }] };
+    expect((await execute(query)).data).toEqual(data);
+    expect((await post("/graphql", { query })).data).toEqual(data);
+    expect((await execute(query, {}, { includeDrafts: true })).data).toEqual(data);
   });
 
   it("batches reverse counts and keeps membership consistent with the requested version", async () => {

@@ -75,6 +75,16 @@ export function recordSqlMetrics(
   }
 }
 
+export function recordBatchMetrics(durationMs: number, statementCount: number, batched: boolean, phase?: string) {
+  recordSqlMetrics(durationMs, {
+    statementCount,
+    hopCount: batched ? 1 : statementCount,
+    batchHopCount: batched ? 1 : 0,
+    batchedStatementCount: batched ? statementCount : 0,
+    phase,
+  });
+}
+
 export function getSqlMetrics() {
   const store = sqlMetricsStorage.getStore();
   if (!store) return null;
