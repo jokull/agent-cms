@@ -12,6 +12,9 @@ export async function seedBlog(
   base: string,
   extraPostCount: number,
 ) {
+  function api(method: string, path: "/api/models" | "/api/records", body: unknown): Promise<{ id: string }>;
+  function api(method: string, path: "/api/search", body: unknown): Promise<{ results: unknown[] }>;
+  function api(method: string, path: string, body?: unknown): Promise<unknown>;
   async function api(method: string, path: string, body?: unknown) {
     const res = await send(new Request(`${base}${path}`, {
       method,
@@ -22,7 +25,18 @@ export async function seedBlog(
       const text = await res.text();
       throw new Error(`${method} ${path} → ${res.status}: ${text}`);
     }
-    return res.json();
+    const value: unknown = await res.json();
+    if (path === "/api/models" || path === "/api/records") {
+      if (!value || typeof value !== "object" || !("id" in value) || typeof value.id !== "string") {
+        throw new Error(`${method} ${path} did not return an ID`);
+      }
+    }
+    if (path === "/api/search") {
+      if (!value || typeof value !== "object" || !("results" in value) || !Array.isArray(value.results)) {
+        throw new Error("Search did not return results");
+      }
+    }
+    return value;
   }
   console.log(`Seeding CMS at ${base}...`);
 
@@ -393,21 +407,6 @@ export async function seedBlog(
   //
   // Example: searching "dealing with too much data" should find the post about
   // information overload even though it discusses attention and curation, not databases.
-
-  function dast(...paragraphs: string[]) {
-    return {
-      value: {
-        schema: "dast",
-        document: {
-          type: "root",
-          children: paragraphs.map((text) => ({
-            type: "paragraph",
-            children: [{ type: "span", value: text }],
-          })),
-        },
-      },
-    };
-  }
 
   function dastWithHeadings(
     sections: Array<{ heading?: string; paragraphs: string[] }>
