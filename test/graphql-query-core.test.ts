@@ -576,6 +576,23 @@ describe("GraphQL query execution", () => {
     expect(payload).not.toContain("unselected");
   });
 
+  it("preserves objects and nulls inside a published link list", async () => {
+    const { model, publish, execute, post } = fixture();
+    await model("team", { name: "string" });
+    const team = await publish("team", { name: "Engineering" });
+    await model("person", { team: { fieldType: "link", validators: { item_item_type: ["team"] } } });
+    const member = await publish("person", { team });
+    const guest = await publish("person", {});
+    await model("post", { authors: { fieldType: "links", validators: { items_item_type: ["person"] } } });
+    await publish("post", { authors: [guest, member] });
+    const query = "{ allPosts { authors { team { name } } } }";
+    const data = { allPosts: [{ authors: [{ team: null }, { team: { name: "Engineering" } }] }] };
+    expect((await post("/graphql", { query })).data).toEqual(data);
+    const { result, count } = await observeReads(() => execute(query));
+    expect(result.data).toEqual(data);
+    expect(count).toBe(1);
+  });
+
   it("projects ordered link lists and nested media without fetching unrelated record fields", async () => {
     const { model, publish, post, execute } = fixture();
     const asset = await post("/api/assets", { filename: "photo.jpg", mimeType: "image/jpeg", size: 128 });

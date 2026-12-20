@@ -932,14 +932,16 @@ function buildProjection(
         const nested = buildProjection(selection.nested, metadata, linked);
         const table = `"${target.tableName}" ${linked}`;
         const published = `${linked}."_status" IN ('published', 'updated')`;
+        // SQLite 3.54 drops the JSON subtype at a subquery boundary. Mark the
+        // result as JSON again so the parent embeds an object or array, not text.
         if (selection.kind === "link") {
-          parts.push([key, `(SELECT ${nested.objectSql} FROM ${table} WHERE ${linked}.id = ${cell} AND ${published})`]);
+          parts.push([key, `json((SELECT ${nested.objectSql} FROM ${table} WHERE ${linked}.id = ${cell} AND ${published}))`]);
         } else {
           // A links array is ordered and may repeat IDs. Resolve by array
           // position rather than returning the target table's index order.
-          parts.push([key, `(SELECT json_group_array(${nested.objectSql} ORDER BY ${ids}.key)
+          parts.push([key, `json((SELECT json_group_array(${nested.objectSql} ORDER BY ${ids}.key)
             FROM json_each(${cell}) ${ids} CROSS JOIN ${table}
-            WHERE ${linked}.id = ${ids}.value AND ${published})`]);
+            WHERE ${linked}.id = ${ids}.value AND ${published}))`]);
         }
         if (nested.remaining.length || nested.children.length) {
           children.push({ key: selection.responseKey, projection: nested });
