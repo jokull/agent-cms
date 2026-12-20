@@ -13,7 +13,7 @@
     },
     "./lib": {
       "types": "./dist/lib.d.mts",
-      "import": "./src/lib.ts"
+      "import": "./dist/lib.mjs"
     }
   },
   "files": [

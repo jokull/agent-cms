@@ -3,16 +3,6 @@
 Upstream friction found while building `examples/blocks-editor`. Grouped by the
 package we author. Each entry: what it is, why it hurts, a suggested fix.
 
-## agent-cms (`src/`, this repo)
-
-- **`./lib` export points at source, types at a build artifact.**
-  `package.json` `exports["./lib"]` = `{ "types": "./dist/lib.d.mts", "import": "./src/lib.ts" }`.
-  A consumer (like this demo's `tsx` server) imports `agent-cms/lib` and must
-  transpile `src/lib.ts` (the whole Effect service layer) itself; and the
-  `types` path only exists after a `tsdown` build. Suggested: ship `dist/lib.mjs`
-  + `dist/lib.d.mts` and point both `types` and `import` at `dist/` (the root
-  entry already does), or export a real built lib entry.
-
 ## @agent-cms/codegen
 
 - **Generated `procedures.ts` mixes import extensions.**
