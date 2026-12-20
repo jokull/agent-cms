@@ -50,6 +50,9 @@ function contentSetup(handler: (request: Request) => Promise<Response>) {
   return { model, publish, post };
 }
 
+// These integration tests each start workerd and provision a fresh D1 database.
+const d1TestOptions = { timeout: 15_000 };
+
 async function d1Fixture() {
   const { Miniflare } = await import("miniflare");
   const worker = new Miniflare({
@@ -409,7 +412,7 @@ describe("GraphQL query execution", () => {
     expect(payload).not.toContain("unselected");
   });
 
-  it("batches draft block tables within D1's compound query limit", async () => {
+  it("batches draft block tables within D1's compound query limit", d1TestOptions, async () => {
     const { model, publish, app } = await d1Fixture();
     const types = Array.from({ length: 6 }, (_, i) => `card${i}`);
     for (const type of types) await model(type, {}, true);
@@ -431,7 +434,7 @@ describe("GraphQL query execution", () => {
     expect(response.headers.get("X-Sql-Hop-Count")).toBe("2");
   });
 
-  it("keeps many paged roots inside D1's per-statement binding limit", async () => {
+  it("keeps many paged roots inside D1's per-statement binding limit", d1TestOptions, async () => {
     const { model, publish, app } = await d1Fixture();
     await model("post", { title: "string" });
     await publish("post", { title: "First" });
@@ -447,7 +450,7 @@ describe("GraphQL query execution", () => {
     expect(response.headers.get("X-Published-Fast-Path-Sql-Count")).toBe("2");
   });
 
-  it("projects wide published records on D1, including nulls and nested objects", async () => {
+  it("projects wide published records on D1, including nulls and nested objects", d1TestOptions, async () => {
     const { model, publish, app } = await d1Fixture();
     await model("person", { name: "string" });
     const author = await publish("person", { name: "Ada" });

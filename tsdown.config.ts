@@ -5,11 +5,11 @@ export default defineConfig({
   format: "esm",
   dts: true,
   clean: true,
-  // @agent-cms/dast is a workspace types+constants package with zero runtime
-  // deps — inline it into dist so the published `agent-cms` tarball is
-  // self-contained and consumers need not install it.
-  noExternal: ["@agent-cms/dast"],
+  copy: [{ from: "node_modules/@effect/sql-d1/LICENSE", to: "dist", rename: "LICENSE.sql-d1" }],
   deps: {
+    // Inline the workspace DAST constants and the D1 adapter. Otherwise npm can
+    // resolve the adapter's Effect peer to a different version than the CMS uses.
+    alwaysBundle: ["@agent-cms/dast", "@effect/sql-d1"],
     onlyBundle: false,
   },
 });

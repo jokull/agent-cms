@@ -14,12 +14,6 @@ importers:
       '@datocms/cma-client-node':
         specifier: ^5.4.18
         version: 5.4.18
-      '@effect/platform-node':
-        specifier: 4.0.0-rc.109
-        version: 4.0.0-rc.109(effect@4.0.0-rc.109)
-      '@effect/sql-d1':
-        specifier: 4.0.0-rc.109
-        version: 4.0.0-rc.109(effect@4.0.0-rc.109)
       agents:
         specifier: ^0.8.6
         version: 0.8.6(@babel/core@7.29.7)(@babel/runtime@7.29.2)(@cloudflare/codemode@0.3.2(@modelcontextprotocol/sdk@1.28.0(@cfworker/json-schema@4.1.1))(zod@4.3.6))(@cloudflare/workers-types@4.20260317.1)(react@19.2.8)(rolldown@1.2.4)(vite@7.3.6(@types/node@24.13.3)(tsx@4.23.12))(zod@4.3.6)
@@ -69,6 +63,12 @@ importers:
       '@effect/language-service':
         specifier: ^0.87.2
         version: 0.87.2
+      '@effect/platform-node':
+        specifier: 4.0.0-rc.109
+        version: 4.0.0-rc.109(effect@4.0.0-rc.109)
+      '@effect/sql-d1':
+        specifier: 4.0.0-rc.109
+        version: 4.0.0-rc.109(effect@4.0.0-rc.109)
       '@effect/sql-sqlite-node':
         specifier: 4.0.0-rc.109
         version: 4.0.0-rc.109(effect@4.0.0-rc.109)

@@ -1,6 +1,6 @@
 {
   "name": "agent-cms",
-  "version": "0.4.7",
+  "version": "0.4.8",
   "description": "Agent-first headless CMS for Cloudflare Workers. Schema, content, and assets via MCP. GraphQL delivery.",
   "type": "module",
   "packageManager": "pnpm@10.32.1",
@@ -19,6 +19,7 @@
   "files": [
     "dist/*.mjs",
     "dist/*.mts",
+    "dist/LICENSE.sql-d1",
     "migrations",
     "README.md",
     "PROMPT.md",
@@ -63,8 +64,6 @@
   "dependencies": {
     "@cloudflare/codemode": "^0.3.2",
     "@datocms/cma-client-node": "^5.4.18",
-    "@effect/platform-node": "4.0.0-rc.109",
-    "@effect/sql-d1": "4.0.0-rc.109",
     "agents": "^0.8.6",
     "datocms-structured-text-dastdown": "^5.1.16",
     "datocms-structured-text-to-plain-text": "^5.1.16",
@@ -83,6 +82,8 @@
     "@agent-cms/dast": "workspace:*",
     "@cloudflare/workers-types": "^4.20260317.1",
     "@effect/language-service": "^0.87.2",
+    "@effect/platform-node": "4.0.0-rc.109",
+    "@effect/sql-d1": "4.0.0-rc.109",
     "@effect/sql-sqlite-node": "4.0.0-rc.109",
     "@modelcontextprotocol/sdk": "^1.28.0",
     "@oxlint/plugins": "1.81.0",
