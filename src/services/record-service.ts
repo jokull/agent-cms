@@ -17,7 +17,7 @@ import {
 } from "../schema-engine/sql-records.js";
 import { compileFilterToSql, compileOrderBy, type FilterCompilerOpts } from "../graphql/filter-compiler.js";
 import * as PublishService from "./publish-service.js";
-import { writeStructuredText, writeRichText, validateStructuredText, validateRichText, deleteBlocksForField, getStructuredTextStorageKey, materializeRecordStructuredTextFields, materializeStructuredTextValue, type RichTextWriteBlock } from "./structured-text-service.js";
+import { enforceStructuredTextLimits, writeStructuredText, writeRichText, validateStructuredText, validateRichText, deleteBlocksForField, getStructuredTextStorageKey, materializeRecordStructuredTextFields, materializeStructuredTextValue, type RichTextWriteBlock } from "./structured-text-service.js";
 import type { AssetRow, ModelRow, FieldRow, ParsedFieldRow } from "../db/row-types.js";
 import { parseFieldValidators, isContentRow } from "../db/row-types.js";
 import { getSlugSource, getBlockWhitelist, getBlocksOnly, getRichTextBlockWhitelist, getInlineBlockWhitelist, getStructuredTextLinkModels, isRequired, findUniqueConstraintViolations, isUnique, getLinkTargets, getLinksTargets, collectValueValidationIssues } from "../db/validators.js";
@@ -37,6 +37,7 @@ import {
 } from "../media-field.js";
 import { StructuredTextWriteInput } from "../dast/schema.js";
 import { pruneBlockNodes, expandStructuredTextShorthand } from "../dast/index.js";
+import { checkPatchBlocksMutationSize } from "../dast/limits.js";
 import { fireHook } from "../hooks.js";
 import { likeContains } from "../sql-util.js";
 import * as VersionService from "./version-service.js";
@@ -465,6 +466,7 @@ const processCreateLikeRecordFields = Effect.fn("processCreateLikeRecordFields")
 
           // SAFETY: per-locale DAST values in a decoded locale map are cell values.
           const expandedLocale = expandStructuredTextShorthand(localeValue as StoredFieldValue);
+          yield* enforceStructuredTextLimits(field.api_key, expandedLocale);
 
           const stInput = yield* Schema.decodeUnknownEffect(StructuredTextWriteInput)(scopeStructuredTextIds(expandedLocale, `${field.api_key}:${localeCode}`)).pipe(
             Effect.mapError((e) => new ValidationError({
@@ -501,6 +503,7 @@ const processCreateLikeRecordFields = Effect.fn("processCreateLikeRecordFields")
       }
 
       const expanded = expandStructuredTextShorthand(cellValue(data, field.api_key));
+      yield* enforceStructuredTextLimits(field.api_key, expanded);
 
       const stInput = yield* Schema.decodeUnknownEffect(StructuredTextWriteInput)(expanded).pipe(
         Effect.mapError((e) => new ValidationError({
@@ -1037,6 +1040,13 @@ export function patchRecord(id: string, body: PatchRecordInput, actor?: RequestA
             const existingLocaleMap = parseExistingLocaleMap(cellValue(existing, field.api_key));
             const nextLocaleMap = { ...existingLocaleMap };
 
+            // Check payload limits for every locale before any block row is deleted.
+            for (const localeValue of Object.values(localeMap)) {
+              if (localeValue === null) continue;
+              // SAFETY: per-locale DAST values in a decoded locale map are cell values.
+              yield* enforceStructuredTextLimits(field.api_key, expandStructuredTextShorthand(localeValue as StoredFieldValue));
+            }
+
             for (const [localeCode, localeValue] of Object.entries(localeMap)) {
               yield* deleteBlocksForField({
                 rootRecordId: id,
@@ -1083,6 +1093,7 @@ export function patchRecord(id: string, body: PatchRecordInput, actor?: RequestA
           }
 
           const expanded = expandStructuredTextShorthand(cellValue(data, field.api_key));
+          yield* enforceStructuredTextLimits(field.api_key, expanded);
 
           const stInput = yield* Schema.decodeUnknownEffect(StructuredTextWriteInput)(expanded).pipe(
             Effect.mapError((e) => new ValidationError({
@@ -1565,6 +1576,13 @@ function applyPatchToNestedStructuredText(
  * (with deleted blocks auto-pruned).
  */
 export const patchBlocksForField = Effect.fn("patchBlocksForField")(function* (body: PatchBlocksInput, actor?: RequestActor | null) {
+  const mutationError = checkPatchBlocksMutationSize(
+    body.fieldApiKey,
+    Object.keys(body.blocks).length + (body.append?.length ?? 0),
+  );
+  if (mutationError) {
+    return yield* new ValidationError({ message: mutationError, field: body.fieldApiKey, code: "structured_text" });
+  }
 
   const model = yield* getModelByApiKey(body.modelApiKey);
   if (!model) return yield* new NotFoundError({ entity: "Model", id: body.modelApiKey });
@@ -1750,6 +1768,9 @@ export const patchBlocksForField = Effect.fn("patchBlocksForField")(function* (b
   } else {
     finalDastValue = existingEnvelope.value;
   }
+
+  // Reject oversized results before the delete-all below churns block rows.
+  yield* enforceStructuredTextLimits(field.api_key, { value: finalDastValue, blocks: mergedBlocks });
 
   // Now do the standard delete-all + rewrite using the merged data
   yield* deleteBlocksForField({ rootRecordId: body.recordId, fieldApiKey: field.api_key });

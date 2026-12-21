@@ -156,6 +156,21 @@ Two prompts for common workflows:
 
 JSON REST API for programmatic access. Models, fields, records, assets, locales, publish/unpublish, scheduling, bulk operations, schema import/export.
 
+#### Structured text write limits
+
+Every structured_text write (REST, MCP, bulk, `patch_blocks`) is checked against payload guardrails
+before any block row is touched. Over-limit writes fail with a `400` validation error
+(`code: "structured_text"`) that names the limit:
+
+| Limit | Default |
+| --- | --- |
+| Blocks per structured_text value, nested blocks included (each locale counts separately) | 1000 |
+| DAST tree depth (root's children are depth 1) | 32 |
+| Block nesting depth (blocks inside blocks) | 8 |
+| `patch_blocks` entries per call (`blocks` + `append`) | 200 |
+
+The constants live in [`src/dast/limits.ts`](src/dast/limits.ts).
+
 ### `/api/search` — Search
 
 FTS5 keyword search with BM25 ranking and snippets, scoped to all models or a single model. When `AI` + `VECTORIZE` bindings are configured:
