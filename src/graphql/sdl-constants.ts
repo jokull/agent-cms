@@ -83,6 +83,7 @@ type Asset {
   _updatedAt: String!
   _createdBy: String
   _updatedBy: String
+  """Responsive srcSet/aspect-ratio data. Null when the asset has no width/height (backfill them with PATCH /api/assets/:id)."""
   responsiveImage(transforms: ImageTransformParams, cfImagesParams: ImageTransformParams, imgixParams: ImgixParamsShim): ResponsiveImage
 }
 type FocalPoint {

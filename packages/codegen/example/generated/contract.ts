@@ -306,7 +306,7 @@ export interface AssetImportInput {
   imageId?: string; imageDeliveryBase?: string;
   blurhash?: string; colors?: readonly string[]; focalPoint?: { x: number; y: number }; tags?: readonly string[];
 }
-export interface AssetUpdateInput { alt?: string; title?: string; width?: number; height?: number; }
+export interface AssetUpdateInput { alt?: string; title?: string; width?: number; height?: number; blurhash?: string | null; focalPoint?: { x: number; y: number } | null; }
 export interface AssetUsage { modelApiKey: string; recordId: string; fieldApiKey: string; }
 export interface AssetCreateResult {
   id: string; filename: string; mimeType: string; size: number;

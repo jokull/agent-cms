@@ -7,7 +7,7 @@ import { generateId } from "../id.js";
 import { NotFoundError, ValidationError, ReferenceConflictError } from "../errors.js";
 import type { AssetRow, ModelRow } from "../db/row-types.js";
 import type { ImagesBinding } from "../images-binding.js";
-import type { CreateAssetInput, CreateUploadUrlInput, ImportAssetFromUrlInput } from "./input-schemas.js";
+import type { CreateAssetInput, CreateUploadUrlInput, ImportAssetFromUrlInput, UpdateAssetMetadataInput } from "./input-schemas.js";
 import { encodeJson, decodeJsonIfString } from "../json.js";
 
 import {
@@ -522,7 +522,7 @@ export const replaceAsset = Effect.fn("replaceAsset")(function* (id: string, bod
   return replaced;
 });
 
-export const updateAssetMetadata = Effect.fn("updateAssetMetadata")(function* (id: string, body: { alt?: string; title?: string; width?: number; height?: number }, actor?: RequestActor | null) {
+export const updateAssetMetadata = Effect.fn("updateAssetMetadata")(function* (id: string, body: UpdateAssetMetadataInput, actor?: RequestActor | null) {
   const sql = yield* SqlClient.SqlClient;
 
   const rows = yield* sql.unsafe<AssetRow>("SELECT * FROM assets WHERE id = ?", [id]);
@@ -532,17 +532,22 @@ export const updateAssetMetadata = Effect.fn("updateAssetMetadata")(function* (i
   const title = body.title !== undefined ? body.title : rows[0].title;
   const width = body.width !== undefined ? body.width : rows[0].width;
   const height = body.height !== undefined ? body.height : rows[0].height;
+  const blurhash = body.blurhash !== undefined ? body.blurhash : rows[0].blurhash;
+  const focalPoint = body.focalPoint !== undefined
+    ? (body.focalPoint === null ? null : encodeJson(body.focalPoint))
+    : rows[0].focal_point;
 
   const now = DateTime.formatIso(yield* DateTime.now);
   yield* sql.unsafe(
-    "UPDATE assets SET alt = ?, title = ?, width = ?, height = ?, updated_at = ?, updated_by = ? WHERE id = ?",
-    [alt, title, width, height, now, actor?.label ?? null, id]
+    "UPDATE assets SET alt = ?, title = ?, width = ?, height = ?, blurhash = ?, focal_point = ?, updated_at = ?, updated_by = ? WHERE id = ?",
+    [alt, title, width, height, blurhash, focalPoint, now, actor?.label ?? null, id]
   );
 
   const resolveUrl = yield* assetUrlResolver;
 
   return {
-    id, alt, title, width, height,
+    id, alt, title, width, height, blurhash,
+    focalPoint: body.focalPoint !== undefined ? body.focalPoint : decodeJsonIfString(rows[0].focal_point),
     url: resolveUrl({
       id,
       filename: rows[0].filename,

@@ -195,6 +195,10 @@ export const UpdateAssetMetadataInput = Schema.Struct({
     Schema.check(Schema.isInt()),
     Schema.check(Schema.isGreaterThan(0)),
   )),
+  /** BlurHash placeholder string; `null` clears it. */
+  blurhash: Schema.optional(Schema.NullOr(Schema.String)),
+  /** Focal point as fractions of width/height (0..1); `null` clears it. */
+  focalPoint: Schema.optional(Schema.NullOr(Schema.Struct({ x: UnitIntervalNumber, y: UnitIntervalNumber }))),
 });
 export type UpdateAssetMetadataInput = typeof UpdateAssetMetadataInput.Type;
 

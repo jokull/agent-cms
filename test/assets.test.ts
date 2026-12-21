@@ -380,4 +380,41 @@ describe("Asset REST API", () => {
       expect(res.status).toBe(200);
     });
   });
+  describe("PATCH /api/assets/:id — blurhash and focalPoint", () => {
+    it("sets, keeps and clears blurhash and focalPoint", async () => {
+      const asset = await (await jsonRequest(handler, "POST", "/api/assets", {
+        filename: "hero.jpg", mimeType: "image/jpeg", size: 1, width: 800, height: 600,
+      })).json();
+
+      const set = await jsonRequest(handler, "PATCH", `/api/assets/${asset.id}`, {
+        blurhash: "LEHV6nWB2yk8pyo0adR*.7kCMdnj",
+        focalPoint: { x: 0.25, y: 0.75 },
+      });
+      expect(set.status).toBe(200);
+      expect((await set.json()).focalPoint).toEqual({ x: 0.25, y: 0.75 });
+      let read = await (await jsonRequest(handler, "GET", `/api/assets/${asset.id}`)).json();
+      expect(read.blurhash).toBe("LEHV6nWB2yk8pyo0adR*.7kCMdnj");
+      expect(JSON.parse(read.focal_point)).toEqual({ x: 0.25, y: 0.75 });
+
+      // Omitted keys are left alone.
+      await jsonRequest(handler, "PATCH", `/api/assets/${asset.id}`, { alt: "Hero" });
+      read = await (await jsonRequest(handler, "GET", `/api/assets/${asset.id}`)).json();
+      expect(read.blurhash).toBe("LEHV6nWB2yk8pyo0adR*.7kCMdnj");
+      expect(JSON.parse(read.focal_point)).toEqual({ x: 0.25, y: 0.75 });
+
+      // null clears.
+      await jsonRequest(handler, "PATCH", `/api/assets/${asset.id}`, { blurhash: null, focalPoint: null });
+      read = await (await jsonRequest(handler, "GET", `/api/assets/${asset.id}`)).json();
+      expect(read.blurhash).toBeNull();
+      expect(read.focal_point).toBeNull();
+    });
+
+    it("rejects a focal point outside 0..1", async () => {
+      const asset = await (await jsonRequest(handler, "POST", "/api/assets", {
+        filename: "hero.jpg", mimeType: "image/jpeg", size: 1,
+      })).json();
+      const res = await jsonRequest(handler, "PATCH", `/api/assets/${asset.id}`, { focalPoint: { x: 1.5, y: 0.5 } });
+      expect(res.status).toBe(400);
+    });
+  });
 });

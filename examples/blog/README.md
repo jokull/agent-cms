@@ -78,7 +78,7 @@ pnpm dev
 
 ## Key Features Demonstrated
 
-- **responsiveImage** — Cloudflare Image Resizing with srcSet/webpSrcSet generation
+- **responsiveImage** — Cloudflare Image Resizing with srcSet/webpSrcSet generation. It returns `null` when the asset has no `width`/`height`, so an image uploaded without dimensions renders nothing; backfill them with `PATCH /api/assets/:id`.
 - **StructuredText** — DAST rendering with block dispatch (hero, code, image gallery)
 - **gql.tada** — fully typed GraphQL queries from introspected schema
 - **Service bindings** — zero-latency worker-to-worker communication
