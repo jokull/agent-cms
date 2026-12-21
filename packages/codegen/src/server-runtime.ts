@@ -400,7 +400,7 @@ export interface CmsExecutor {
   assetsImportFromUrl(data: unknown, actor: RequestActor | null): Promise<Result<unknown, never>>;
   assetsUpdate(
     id: string,
-    metadata: { alt?: string; title?: string; width?: number; height?: number },
+    metadata: { alt?: string; title?: string; width?: number; height?: number; blurhash?: string | null; focalPoint?: { x: number; y: number } | null },
     actor: RequestActor | null,
   ): Promise<Result<unknown, RecordNotFound>>;
   assetsReplace(id: string, data: unknown, actor: RequestActor | null): Promise<Result<unknown, RecordNotFound>>;

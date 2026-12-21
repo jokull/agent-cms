@@ -445,7 +445,8 @@ Focal points, blurhash, and color palette are stored per-asset. Cloudflare Image
 > srcSet breakpoints or an aspect ratio without them, so images uploaded without dimensions
 > silently render nothing rather than erroring. If a `responsiveImage` field comes back empty,
 > check the asset row first. Dimensions can be backfilled with
-> `PATCH /api/assets/:id` (`width`, `height`).
+> `PATCH /api/assets/:id` (`width`, `height`). The same endpoint also sets `blurhash` and
+> `focalPoint` (`{ x, y }` in 0..1); `null` clears either one.
 
 ### Canonical URLs
 

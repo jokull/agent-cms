@@ -365,7 +365,7 @@ export function isAssetImportInput<T>(value: unknown): value is T {
 
 const isAssetUpdateInputCheck: (value: unknown) => boolean = shape(
   {},
-  { alt: isString, title: isString, width: isNumber, height: isNumber },
+  { alt: isString, title: isString, width: isNumber, height: isNumber, blurhash: isNullableString, focalPoint: isNullableFocalPoint },
 );
 export function isAssetUpdateInput<T>(value: unknown): value is T {
   return isAssetUpdateInputCheck(value);
