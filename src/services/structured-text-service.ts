@@ -7,6 +7,14 @@ import { contentTableName } from "../dynamic/tables.js";
 import { SqlClient, SqlError } from "effect/unstable/sql";
 import { validateBlocksOnly, extractAllBlockIds, extractBlockIds, extractLinkIds } from "../dast/index.js";
 import { ValidationError } from "../errors.js";
+import {
+  blockCountMessage,
+  blockDepthMessage,
+  checkDastDepth,
+  checkStructuredTextLimits,
+  MAX_NESTED_BLOCK_DEPTH,
+  MAX_STRUCTURED_TEXT_BLOCKS,
+} from "../dast/limits.js";
 import { DastDocumentInput, DastDocumentSchema, StructuredTextWriteInput } from "../dast/schema.js";
 import { runBatchedQueries, type BatchedQuery } from "../db/run-batched-queries.js";
 import type { FieldRow, ParsedFieldRow } from "../db/row-types.js";
@@ -98,8 +106,27 @@ function deserializeValue(value: StoredFieldValue | undefined): StoredFieldValue
   return value;
 }
 
+function limitError(fieldApiKey: string, message: string) {
+  return new ValidationError({ message, field: fieldApiKey, code: "structured_text" });
+}
+
+/**
+ * Reject a raw structured_text write payload (`{ value, blocks }`) that breaks
+ * the payload guardrails in `src/dast/limits.ts` (block count, DAST depth,
+ * block nesting depth). Runs on undecoded JSON, so callers invoke it before the
+ * schema decode and before deleting any existing block rows.
+ */
+// oxlint-disable-next-line anti-slop/no-unknown-parameters -- guard on raw structured_text write payloads, ahead of the Schema decode.
+export function enforceStructuredTextLimits(fieldApiKey: string, payload: unknown): Effect.Effect<void, ValidationError> {
+  const message = checkStructuredTextLimits(fieldApiKey, payload);
+  return message ? Effect.fail(limitError(fieldApiKey, message)) : Effect.void;
+}
+
 // oxlint-disable-next-line anti-slop/no-unknown-parameters -- decode boundary: accepts unvalidated structured_text write payloads and runs Schema decoding.
 function decodeStructuredTextInput(fieldApiKey: string, value: unknown) {
+  // Bound the DAST depth before the recursive schema decode walks it.
+  const depthError = isObjectRecord(value) ? checkDastDepth(fieldApiKey, value.value) : null;
+  if (depthError) return Effect.fail(limitError(fieldApiKey, depthError));
   return Schema.decodeUnknownEffect(StructuredTextWriteInput)(value).pipe(
     Effect.mapError((e) => new ValidationError({
       message: `Invalid StructuredText for field '${fieldApiKey}': ${e.message}`,
@@ -302,6 +329,12 @@ const compileStructuredText = Effect.fn("compileStructuredText")(function* (
   const { sql, seenBlockIds } = ctx;
   const { fieldApiKey, input, allowedBlockTypes, allowedInlineBlockTypes, allowedLinkModels, blocksOnly } = params;
 
+  if (container.depth > MAX_NESTED_BLOCK_DEPTH && Object.keys(input.blocks).length > 0) {
+    return yield* limitError(fieldApiKey, blockDepthMessage(fieldApiKey, container.depth));
+  }
+  const depthError = checkDastDepth(fieldApiKey, input.value);
+  if (depthError) return yield* limitError(fieldApiKey, depthError);
+
   const dast = yield* validateDastForField(fieldApiKey, input.value, blocksOnly);
   // Block-position `block` nodes use `allowedBlockTypes`; `inlineBlock` nodes use
   // the inline whitelist when present, otherwise fall back to `allowedBlockTypes`.
@@ -344,6 +377,9 @@ const compileStructuredText = Effect.fn("compileStructuredText")(function* (
       });
     }
     seenBlockIds.add(blockId);
+    if (seenBlockIds.size > MAX_STRUCTURED_TEXT_BLOCKS) {
+      return yield* limitError(ctx.rootFieldApiKey, blockCountMessage(ctx.rootFieldApiKey, seenBlockIds.size));
+    }
 
     const rawBlock = input.blocks[blockId];
     if (!isObjectRecord(rawBlock)) {
@@ -537,10 +573,9 @@ export interface StructuredTextWriteParams {
  */
 const compileStructuredTextValue = Effect.fn("compileStructuredTextValue")(function* (params: StructuredTextWriteParams) {
   const sql = yield* SqlClient.SqlClient;
-  const input = yield* decodeStructuredTextInput(params.fieldApiKey, {
-    value: params.value,
-    blocks: params.blocks ?? {},
-  });
+  const payload = { value: params.value, blocks: params.blocks ?? {} };
+  yield* enforceStructuredTextLimits(params.fieldApiKey, payload);
+  const input = yield* decodeStructuredTextInput(params.fieldApiKey, payload);
   return yield* compileStructuredText(
     {
       sql,
@@ -1178,6 +1213,12 @@ const writeRichTextBlocks = Effect.fn("writeRichTextBlocks")(function* (params: 
     }
     seenBlockIds.add(blockId);
     blockIds.push(blockId);
+    if (seenBlockIds.size > MAX_STRUCTURED_TEXT_BLOCKS) {
+      return yield* limitError(params.rootFieldApiKey, blockCountMessage(params.rootFieldApiKey, seenBlockIds.size));
+    }
+    if (params.depth > MAX_NESTED_BLOCK_DEPTH) {
+      return yield* limitError(fieldApiKey, blockDepthMessage(fieldApiKey, params.depth));
+    }
 
     const blockModel = yield* getBlockModelSchema(sql, block.block_type);
     const row: DynamicRow = {
